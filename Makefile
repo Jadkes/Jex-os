@@ -37,7 +37,7 @@ QEMU      = qemu-system-i386
 # 44.1 kHz / s16 / stereo and PipeWire converts to the device rate itself;
 # a backend that insists on 48 kHz would play the stream fast.
 QEMU_OPTS = -serial stdio \
-            -smp 2 \
+            -smp 4 \
             -machine pcspk-audiodev=audio0 \
             -audiodev pa,id=audio0,out.mixing-engine=off \
             -netdev user,id=net0,hostfwd=tcp::8080-:80 \
@@ -158,6 +158,7 @@ FLAG_LINE  = $(CC) $(CFLAGS) $(MP3_CFLAGS) $(ASFLAGS) $(LDFLAGS)
 ## Host tools 
 MKJEXFS   = $(BUILD)/tools/mkjexfs
 MKJEXFS3  = $(BUILD)/tools/mkjexfs3
+JEXFS2TO3 = $(BUILD)/tools/jexfs2to3
 JEXFSCK3  = $(BUILD)/tools/jexfsck3
 J3CRASH   = $(BUILD)/tools/j3crash
 V3_JOURNAL_SRC = src/fs/jexfs3_journal.c
@@ -193,6 +194,20 @@ V3_TEST_IMAGE  = $(BUILD)/jexfs3-test.img
 V3_TEST_BLOCKS ?= 256
 V3_TEST_JOURNAL ?= 64
 V3_CRASH_DIR   = $(BUILD)/j3crash
+V3_DEEP_CRASH_DIR = $(BUILD)/j3crash-deep
+V3_HASH_CRASH_DIR = $(BUILD)/j3crash-hash
+
+# Fifteen maximum-length names leave only 108 bytes of tail in growth/'s
+# 4 KB block, less than the 264 bytes a 255-character dirent needs.  The
+# next create there therefore has to append a data block, which is what the
+# growth tests exercise.
+define V3_FILL_GROWTH
+	$(Q)i=0; while [ $$i -lt 15 ]; do \
+		name=$$(printf 'g%.0s' $$(seq 1 252))$$(printf '%03d' $$i); \
+		: > $(1)/growth/$$name; \
+		i=$$((i+1)); \
+	done
+endef
 
 # Small image for the in-kernel journal replay test.  It has to fit in a
 # static buffer in the kernel (48 * 4 KB = 192 KB) and carries an 8-block
@@ -203,10 +218,37 @@ V3_JOURNAL_IMAGE      = $(BUILD)/jexfs3-journal-test.img
 V3_JOURNAL_BLOCKS     ?= 48
 V3_JOURNAL_LOG        ?= 8
 
+# Read-only depth-2 fixture: 260 one-block extents need a root plus two
+# leaves, so the kernel test can cross both the block and leaf boundaries.
+# The file bytes follow block b -> ((b * 7 + 3) & 0xff) so the test can
+# verify content at any offset without carrying a second copy of the image.
+V3_DEEP_TREE       = $(BUILD)/jexfs3-deep-tree
+V3_DEEP_TREE_STAMP = $(BUILD)/jexfs3-deep-tree.stamp
+V3_DEEP_IMAGE      = $(BUILD)/jexfs3-deep-test.img
+V3_DEEP_BLOCKS     ?= 288
+V3_DEEP_LOG        ?= 8
+V3_DEEP_FILE_BLOCKS = 260
+
+# Hashed-directory fixture: root and hash/ both get an on-disk index over
+# their dirents.  The many distinct names exercise bucket collisions, and
+# a subdirectory proves nested indexed lookups still resolve.
+V3_HASH_TREE       = $(BUILD)/jexfs3-hash-tree
+V3_HASH_TREE_STAMP = $(BUILD)/jexfs3-hash-tree.stamp
+V3_HASH_IMAGE      = $(BUILD)/jexfs3-hash-test.img
+V3_HASH_BLOCKS     ?= 128
+V3_HASH_LOG        ?= 8
+
+# Phase 4: convert the built v2 rootfs image to v3.  The extracted tree is
+# kept so jexfsck3 can compare every converted file byte-for-byte.
+V3_CONVERT_TREE = $(BUILD)/convert-tree
+V3_CONVERT_IMG  = $(BUILD)/jexos-v3.img
+
 ifeq ($(FLAVOR),test)
-V3_PACK_DEP = $(V3_TEST_IMAGE) $(V3_JOURNAL_IMAGE)
+V3_PACK_DEP = $(V3_TEST_IMAGE) $(V3_JOURNAL_IMAGE) $(V3_DEEP_IMAGE) $(V3_HASH_IMAGE)
 V3_PACK_CMD = cp $(V3_TEST_IMAGE) $(ROOTFS_STAGE)/jexfs3.img && \
-              cp $(V3_JOURNAL_IMAGE) $(ROOTFS_STAGE)/jexfs3-journal.img
+              cp $(V3_JOURNAL_IMAGE) $(ROOTFS_STAGE)/jexfs3-journal.img && \
+              cp $(V3_DEEP_IMAGE) $(ROOTFS_STAGE)/jexfs3-deep.img && \
+              cp $(V3_HASH_IMAGE) $(ROOTFS_STAGE)/jexfs3-hash.img
 else
 V3_PACK_DEP =
 V3_PACK_CMD = :
@@ -311,10 +353,17 @@ $(MKJEXFS): tools/mkjexfs.c
 	$(Q)printf "  HOSTCC $<\n"
 	$(Q)$(HOSTCC) -o $@ $<
 
-$(MKJEXFS3): tools/mkjexfs3.c src/include/jexfs3.h
+$(MKJEXFS3): tools/mkjexfs3.c tools/jexfs3_image.c tools/jexfs3_image.h \
+             src/include/jexfs3.h
 	$(Q)mkdir -p $(@D)
-	$(Q)printf "  HOSTCC $<\n"
-	$(Q)$(HOSTCC) -Wall -Wextra -o $@ $<
+	$(Q)printf "  HOSTCC tools/mkjexfs3.c tools/jexfs3_image.c\n"
+	$(Q)$(HOSTCC) -Wall -Wextra -o $@ tools/mkjexfs3.c tools/jexfs3_image.c
+
+$(JEXFS2TO3): tools/jexfs2to3.c tools/jexfs3_image.c tools/jexfs3_image.h \
+              src/include/jexfs3.h src/include/jexfs.h
+	$(Q)mkdir -p $(@D)
+	$(Q)printf "  HOSTCC tools/jexfs2to3.c tools/jexfs3_image.c\n"
+	$(Q)$(HOSTCC) -Wall -Wextra -o $@ tools/jexfs2to3.c tools/jexfs3_image.c
 
 $(JEXFSCK3): tools/jexfsck3.c $(V3_JOURNAL_SRC) src/include/jexfs3.h \
              src/include/jexfs3_journal.h
@@ -336,12 +385,13 @@ $(J3CRASH): tools/j3crash.c $(V3_JOURNAL_SRC) $(V3_WRITE_SRC) \
 # levels.  The stamp keeps the tree from being rebuilt on every make while
 # still picking up a clean build dir.
 $(V3_TREE_STAMP): Makefile
-	$(Q)rm -rf $(V3_TREE) && mkdir -p $(V3_TREE)/dir/sub
+	$(Q)rm -rf $(V3_TREE) && mkdir -p $(V3_TREE)/dir/sub $(V3_TREE)/growth
 	$(Q)printf 'hello jexfs3\n' > $(V3_TREE)/hello.txt
 	$(Q)dd if=/dev/zero bs=1000 count=300 2>/dev/null | tr '\0' 'A' > $(V3_TREE)/data.bin
 	$(Q)dd if=/dev/zero bs=1000 count=200 2>/dev/null | tr '\0' 'B' > $(V3_TREE)/inline.bin
 	$(Q)printf 'nested jexfs3\n' > $(V3_TREE)/dir/nested.txt
 	$(Q)printf 'deep jexfs3\n' > $(V3_TREE)/dir/sub/deep.txt
+	$(call V3_FILL_GROWTH,$(V3_TREE))
 	$(Q)touch $@
 
 $(V3_TEST_IMAGE): $(MKJEXFS3) $(V3_TREE_STAMP)
@@ -352,9 +402,10 @@ $(V3_TEST_IMAGE): $(MKJEXFS3) $(V3_TREE_STAMP)
 # Tiny tree for the kernel-side journal test: one file is enough to prove
 # replay did not disturb ordinary data.
 $(V3_JOURNAL_TREE_STAMP): Makefile
-	$(Q)rm -rf $(V3_JOURNAL_TREE) && mkdir -p $(V3_JOURNAL_TREE)
+	$(Q)rm -rf $(V3_JOURNAL_TREE) && mkdir -p $(V3_JOURNAL_TREE)/growth
 	$(Q)printf 'hello jexfs3\n' > $(V3_JOURNAL_TREE)/hello.txt
 	$(Q)dd if=/dev/zero bs=1000 count=21 2>/dev/null | tr '\0' 'C' > $(V3_JOURNAL_TREE)/big.bin
+	$(call V3_FILL_GROWTH,$(V3_JOURNAL_TREE))
 	$(Q)touch $@
 
 $(V3_JOURNAL_IMAGE): $(MKJEXFS3) $(V3_JOURNAL_TREE_STAMP)
@@ -362,21 +413,73 @@ $(V3_JOURNAL_IMAGE): $(MKJEXFS3) $(V3_JOURNAL_TREE_STAMP)
 	$(Q)./$(MKJEXFS3) $@ $(V3_JOURNAL_BLOCKS) --split=1 \
 		--journal=$(V3_JOURNAL_LOG) $(V3_JOURNAL_TREE)
 
-# Host-side verification of the same image the kernel mounts.
-check-v3: $(JEXFSCK3) $(V3_TEST_IMAGE)
+$(V3_DEEP_TREE_STAMP): Makefile
+	$(Q)rm -rf $(V3_DEEP_TREE) && mkdir -p $(V3_DEEP_TREE)
+	$(Q)$(PYTHON) -c "open('$(V3_DEEP_TREE)/deep.bin','wb').write(b''.join(bytes([(b * 7 + 3) & 0xff]) * 4096 for b in range($(V3_DEEP_FILE_BLOCKS))))"
+	$(Q)touch $@
+
+$(V3_DEEP_IMAGE): $(MKJEXFS3) $(V3_DEEP_TREE_STAMP)
+	$(Q)printf "  JEXFS3  $@\n"
+	$(Q)./$(MKJEXFS3) $@ $(V3_DEEP_BLOCKS) --split=1 \
+		--journal=$(V3_DEEP_LOG) $(V3_DEEP_TREE)
+
+# 32 varied names in hash/ plus a root-level file and a subdirectory.  The
+# root index covers three entries; hash/ covers 35, forcing collisions.
+$(V3_HASH_TREE_STAMP): Makefile
+	$(Q)rm -rf $(V3_HASH_TREE) && mkdir -p $(V3_HASH_TREE)/hash/sub
+	$(Q)printf 'root file\n' > $(V3_HASH_TREE)/root.txt
+	$(Q)printf 'nested\n' > $(V3_HASH_TREE)/hash/sub/nested.txt
+	$(Q)i=0; while [ $$i -lt 32 ]; do \
+		name=$$(printf 'item_%02d_' $$i)$$(printf 'x%.0s' $$(seq 1 $$((i % 9 + 1)))); \
+		printf 'contents %d\n' $$i > $(V3_HASH_TREE)/hash/$$name; \
+		i=$$((i+1)); \
+	done
+	$(Q)touch $@
+
+$(V3_HASH_IMAGE): $(MKJEXFS3) $(V3_HASH_TREE_STAMP)
+	$(Q)printf "  JEXFS3  $@\n"
+	$(Q)./$(MKJEXFS3) $@ $(V3_HASH_BLOCKS) --hash \
+		--journal=$(V3_HASH_LOG) $(V3_HASH_TREE)
+
+# Host-side verification of the same images the kernel mounts.
+check-v3: $(JEXFSCK3) $(V3_TEST_IMAGE) $(V3_DEEP_IMAGE) $(V3_HASH_IMAGE)
 	$(Q)./$(JEXFSCK3) $(V3_TEST_IMAGE) $(V3_TREE)
+	$(Q)./$(JEXFSCK3) $(V3_DEEP_IMAGE) $(V3_DEEP_TREE)
+	$(Q)./$(JEXFSCK3) $(V3_HASH_IMAGE) $(V3_HASH_TREE)
 
 ## Crash simulation: log a transaction, replay every truncation point of
 ## it, then run the full verifier over every resulting image.  No QEMU.
-crash-sim: $(J3CRASH) $(JEXFSCK3) $(V3_TEST_IMAGE)
-	$(Q)rm -rf $(V3_CRASH_DIR) && mkdir -p $(V3_CRASH_DIR)
+crash-sim: $(J3CRASH) $(JEXFSCK3) $(V3_TEST_IMAGE) $(V3_DEEP_IMAGE) $(V3_HASH_IMAGE)
+	$(Q)rm -rf $(V3_CRASH_DIR) $(V3_DEEP_CRASH_DIR) $(V3_HASH_CRASH_DIR)
+	$(Q)mkdir -p $(V3_CRASH_DIR) $(V3_DEEP_CRASH_DIR) $(V3_HASH_CRASH_DIR)
 	$(Q)./$(J3CRASH) $(V3_TEST_IMAGE) --out $(V3_CRASH_DIR)
 	$(Q)set -e; for img in $(V3_CRASH_DIR)/*.img; do \
 		./$(JEXFSCK3) $$img --replay >/dev/null || \
 			{ echo "  CRASHSIM FAILED: $$img"; exit 1; }; \
 	done
+	$(Q)./$(J3CRASH) $(V3_DEEP_IMAGE) --depth2 --out $(V3_DEEP_CRASH_DIR)
+	$(Q)set -e; for img in $(V3_DEEP_CRASH_DIR)/*.img; do \
+		./$(JEXFSCK3) $$img --replay >/dev/null || \
+			{ echo "  CRASHSIM FAILED: $$img"; exit 1; }; \
+	done
+	$(Q)./$(J3CRASH) $(V3_HASH_IMAGE) --hash --out $(V3_HASH_CRASH_DIR)
+	$(Q)set -e; for img in $(V3_HASH_CRASH_DIR)/*.img; do \
+		./$(JEXFSCK3) $$img --replay >/dev/null || \
+			{ echo "  CRASHSIM FAILED: $$img"; exit 1; }; \
+	done
 	$(Q)printf "  CRASHSIM %s image(s) verified\n" \
-		"$$(ls $(V3_CRASH_DIR)/*.img | wc -l)"
+		"$$(ls $(V3_CRASH_DIR)/*.img $(V3_DEEP_CRASH_DIR)/*.img $(V3_HASH_CRASH_DIR)/*.img | wc -l)"
+
+## Phase 4: convert the built v2 rootfs to v3, then verify the image and
+## compare every file against the tree extracted from the v2 source.
+convert: $(JEXFS2TO3) $(JEXFSCK3) $(IMG)
+	$(Q)printf "  CONVERT $(IMG) -> $(V3_CONVERT_IMG)\n"
+	$(Q)rm -rf $(V3_CONVERT_TREE)
+	$(Q)./$(JEXFS2TO3) $(IMG) $(V3_CONVERT_IMG) --tree $(V3_CONVERT_TREE) \
+		--journal=64
+
+check-convert: convert
+	$(Q)./$(JEXFSCK3) $(V3_CONVERT_IMG) $(V3_CONVERT_TREE)
 
 
 ## Build an ISO staging tree.  $(1) is the output name for the log line,
@@ -558,6 +661,7 @@ help:
 	@echo "  make docs-run     Generate docs + serve at :8000"
 	@echo "  make iso          Build GRUB bootable ISO"
 	@echo "  make check-v3     Verify the host-built JexFS v3 test image"
+	@echo "  make check-convert Convert the v2 rootfs to v3 and verify it"
 	@echo "  make run-boottime Boot the timer build; powers off at shell ready"
 	@echo "  make measure-boot Time qemu launch -> shell ready -> poweroff"
 	@echo "  make deliver      Build delivery image (ISO + persistence mirror)"
@@ -571,6 +675,6 @@ help:
 
 -include $(DEPS)
 
-.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test check-v3 crash-sim run-boottime measure-boot FORCE
+.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
 
 FORCE:
