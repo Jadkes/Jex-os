@@ -7,8 +7,9 @@
  * about what a durable file replacement means.
  *
  * Phase 2b replaces the contents of an existing regular file.  Phase 2c
- * adds file creation and unlinking.  Directories are not created,
- * renamed or removed yet.
+ * adds file creation and unlinking.  Phase 2d adds offset writes and
+ * append.  Phase 2e adds directory creation and removal; directory
+ * growth, rename and links are not implemented yet.
  *
  * Thread-safety: the implementation has no static buffers, but the journal
  * helpers it calls keep one.  The kernel serialises calls with its
@@ -70,12 +71,63 @@ int jexfs3_image_replace_file(const struct jexfs3_superblock *sb,
                         const void *data, uint64_t size);
 
 /**
+ * jexfs3_image_write_file - write a range of a regular file.
+ *
+ * Implemented as a copy-on-write recomposition: the old bytes are read,
+ * the new range is spliced in, any gap past EOF becomes zeroes, and the
+ * result goes through the replacement path.  A crash therefore leaves
+ * either the old file or the complete new one, and no data block is
+ * overwritten before the transaction commits.  The cost is one full read
+ * and one full rewrite of the file per call.
+ *
+ * @param sb Validated superblock
+ * @param io Block access and scratch allocation
+ * @param inode_index Inode of an existing regular file
+ * @param data Bytes to write; may be NULL only when size is 0
+ * @param size Byte count
+ * @param offset Start offset; writing past EOF zero-fills the gap
+ * @return 0 on success, -EINVAL on a bad inode or image, -EISDIR when the
+ *         inode is a directory, -ENOSPC when free space or journal space
+ *         runs out, -EFBIG when the range or file is too large,
+ *         -ENOMEM when the recomposition buffer cannot be allocated,
+ *         -ENOSYS without a journal, -EROFS on a read-only device,
+ *         -EIO on a device failure
+ */
+int jexfs3_image_write_file(const struct jexfs3_superblock *sb,
+                            const struct jexfs3_write_io *io,
+                            uint32_t inode_index,
+                            const void *data, uint64_t size,
+                            uint64_t offset);
+
+/**
+ * jexfs3_image_truncate_file - set a regular file's exact size.
+ *
+ * The prefix of the old file is read into scratch memory and handed to
+ * the replacement path, so the same ordered-data transaction applies:
+ * a crash leaves the old file or the complete new one.  Extending a file
+ * zero-fills the new tail, as truncate normally does.
+ *
+ * @param sb Validated superblock
+ * @param io Block access and scratch allocation
+ * @param inode_index Inode of an existing regular file
+ * @param size New size in bytes
+ * @return 0 on success, -EINVAL on a bad inode or image, -EISDIR when the
+ *         inode is a directory, -EFBIG when the size exceeds the image,
+ *         -ENOMEM when the recomposition buffer cannot be allocated,
+ *         -ENOSYS without a journal, -EROFS on a read-only device,
+ *         -EIO on a device failure
+ */
+int jexfs3_image_truncate_file(const struct jexfs3_superblock *sb,
+                               const struct jexfs3_write_io *io,
+                               uint32_t inode_index, uint64_t size);
+
+/**
  * jexfs3_image_create_file - add an empty regular file to a directory.
  *
  * The inode bitmap, the new inode record, the parent directory block and
  * the parent inode are committed as one journal transaction, so a crash
- * leaves the file either absent or complete.  The parent directory must
- * already have room for the entry; growing a directory is a later phase.
+ * leaves the file either absent or complete.  A parent without room for
+ * the entry is grown by one data block.
  *
  * @param sb Validated superblock
  * @param io Block access and scratch allocation
@@ -113,5 +165,79 @@ int jexfs3_image_create_file(const struct jexfs3_superblock *sb,
 int jexfs3_image_unlink_file(const struct jexfs3_superblock *sb,
                              const struct jexfs3_write_io *io,
                              uint32_t parent_inode, const char *name);
+
+/**
+ * jexfs3_image_create_dir - add an empty directory to a directory.
+ *
+ * The new directory gets one data block holding "." and "..", written and
+ * flushed before the inode that names it is logged.  The parent's link
+ * count rises by one, because its entry count of subdirectories is what
+ * the count describes.  The inode bitmap, block bitmap, new inode record,
+ * parent directory block and parent inode commit as one transaction.
+ *
+ * A parent without room for the entry is grown by one data block.
+ *
+ * @param sb Validated superblock
+ * @param io Block access and scratch allocation
+ * @param parent_inode Inode of the directory that receives the entry
+ * @param name Entry name, 1..JEXFS3_NAME_MAX bytes, no slash
+ * @param inode_out Optional newly allocated inode number
+ * @return 0 on success, -EEXIST when the name is taken, -ENOENT when the
+ *         parent inode is not in use, -ENOTDIR when it is not a directory,
+ *         -ENOSPC when no inode or block is free,
+ *         -ENOSYS without a journal, -EROFS on a read-only device,
+ *         -EIO on failure
+ */
+int jexfs3_image_create_dir(const struct jexfs3_superblock *sb,
+                            const struct jexfs3_write_io *io,
+                            uint32_t parent_inode, const char *name,
+                            uint32_t *inode_out);
+
+/**
+ * jexfs3_image_unlink_dir - remove an empty directory from a directory.
+ *
+ * The directory must be empty apart from "." and "..", and its link count
+ * must be exactly 2; anything else returns -ENOTEMPTY.  The entry becomes
+ * a free entry, the parent's link count falls by one, and the child's data
+ * block and inode bitmap bit are released in the same transaction.
+ *
+ * @param sb Validated superblock
+ * @param io Block access and scratch allocation
+ * @param parent_inode Inode of the directory holding the entry
+ * @param name Entry name to remove
+ * @return 0 on success, -ENOENT when the name is absent, -ENOTDIR when the
+ *         parent is not a directory or the entry is not one, -ENOTEMPTY
+ *         when the child still has entries, -ENOSYS without a journal,
+ *         -EROFS on a read-only device, -EIO on failure
+ */
+int jexfs3_image_unlink_dir(const struct jexfs3_superblock *sb,
+                            const struct jexfs3_write_io *io,
+                            uint32_t parent_inode, const char *name);
+
+/**
+ * jexfs3_image_rename - rename an entry or move it to another directory.
+ *
+ * The inode and its data blocks do not move.  One transaction holds both
+ * dirent edits, the link counts when the entry is a directory and that
+ * directory's ".." entry.  An existing target name is not replaced.
+ * Renaming within one directory rewrites the existing dirent when the new
+ * name fits; otherwise the directory grows by one block.
+ *
+ * @param sb Validated superblock
+ * @param io Block access and scratch allocation
+ * @param old_parent Inode of the directory holding the entry
+ * @param old_name Current entry name
+ * @param new_parent Inode of the destination directory
+ * @param new_name New entry name
+ * @return 0 on success, -ENOENT when the source is absent, -EEXIST when
+ *         the target name is taken, -EINVAL for a directory moved into
+ *         its own subtree, -ENOTDIR when a parent is not a directory,
+ *         -ENOSPC when the journal or image is full, -ENOSYS without a
+ *         journal, -EROFS on a read-only device, -EIO on failure
+ */
+int jexfs3_image_rename(const struct jexfs3_superblock *sb,
+                        const struct jexfs3_write_io *io,
+                        uint32_t old_parent, const char *old_name,
+                        uint32_t new_parent, const char *new_name);
 
 #endif /* JEXFS3_WRITE_H */

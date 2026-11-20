@@ -6,8 +6,11 @@
  * interface.  A device supplies block read/write callbacks and the driver
  * validates the superblock, inodes, extents and data checksums before
  * serving lookups, directory iteration and file reads.  Phase 2b replaces
- * existing regular files through a journaled bitmap+inode transaction;
- * creating, unlinking and renaming are later slices.
+ * existing regular files through a journaled bitmap+inode transaction,
+ * phase 2c creates and unlinks them, phase 2d writes ranges and appends
+ * through a copy-on-write recomposition, and phase 2e creates and removes
+ * empty directories.  Rename, directory growth and in-place growth are
+ * later slices.
  */
 
 #ifndef JEXFS3_FS_H
@@ -102,6 +105,38 @@ int jexfs3_read_file(uint32_t inode, void *buf, uint32_t size,
 int jexfs3_replace_file(uint32_t inode, const void *buf, uint64_t size);
 
 /**
+ * jexfs3_write_file - write a range of a regular file.
+ *
+ * Implemented as a copy-on-write recomposition: the old contents are read,
+ * the new range is spliced in, a gap past EOF is zero-filled, and the
+ * result replaces the file.  A crash leaves the old file or the complete
+ * new one.  The cost is one full read and rewrite, so it is the correct
+ * primitive, not yet the fast one.
+ *
+ * @param inode Inode returned by jexfs3_lookup()
+ * @param buf Bytes to write; may be NULL only when size is 0
+ * @param size Byte count
+ * @param offset Start offset; writing past EOF zero-fills the gap
+ * @return 0 on success, negative errno on failure
+ */
+int jexfs3_write_file(uint32_t inode, const void *buf, uint64_t size,
+                      uint64_t offset);
+
+/**
+ * jexfs3_truncate - set a regular file's exact size.
+ *
+ * Shrinking keeps the leading bytes; growing zero-fills the new tail.
+ * Like every write, it is a copy-on-write replacement, so a crash leaves
+ * the old file or the complete new one.  The image must be writable and
+ * carry a journal.
+ *
+ * @param inode Inode returned by jexfs3_lookup()
+ * @param size New size in bytes
+ * @return 0 on success, negative errno on failure
+ */
+int jexfs3_truncate(uint32_t inode, uint64_t size);
+
+/**
  * jexfs3_create_file - create an empty regular file.
  *
  * The parent directory must already have room for the entry; directory
@@ -128,6 +163,51 @@ int jexfs3_create_file(const char *path, uint32_t *inode_out);
  *         negative errno on other failures
  */
 int jexfs3_unlink_file(const char *path);
+
+/**
+ * jexfs3_create_dir - create an empty directory.
+ *
+ * A full parent directory is grown by one data block.  The new directory
+ * holds "." and ".." in one block, written before the inode; the parent's
+ * link count rises by one.
+ *
+ * @param path Absolute path of the new directory
+ * @param inode_out Optional newly allocated inode number
+ * @return 0 on success, -EEXIST when the name is taken, -ENOENT when the
+ *         parent is missing, -ENOTDIR when the parent is not a directory,
+ *         -ENOSPC when no inode, block or slot is free, negative errno on
+ *         other failures
+ */
+int jexfs3_create_dir(const char *path, uint32_t *inode_out);
+
+/**
+ * jexfs3_unlink_dir - remove an empty directory.
+ *
+ * Fails with -ENOTEMPTY when the directory still names anything other
+ * than "." and "..".  The child's data block, inode bit and directory
+ * entry go away together, and the parent's link count falls by one.
+ *
+ * @param path Absolute path of the directory to remove
+ * @return 0 on success, -ENOENT when absent, -ENOTDIR when the parent is
+ *         not a directory or the entry is not one, -ENOTEMPTY when the
+ *         directory is not empty, negative errno on other failures
+ */
+int jexfs3_unlink_dir(const char *path);
+
+/**
+ * jexfs3_rename - rename a file or directory, optionally moving it.
+ *
+ * The target name must not exist.  Moving a directory updates its ".."
+ * entry and both parents' link counts in the same transaction.  A
+ * directory cannot be moved into its own subtree.
+ *
+ * @param old_path Absolute path of the entry to rename
+ * @param new_path Absolute path of the new name
+ * @return 0 on success, -ENOENT when the source or a parent is absent,
+ *         -EEXIST when the target name is taken, -EINVAL for a cycle,
+ *         negative errno on other failures
+ */
+int jexfs3_rename(const char *old_path, const char *new_path);
 
 /**
  * jexfs3_readdir - iterate one directory entry at a time.

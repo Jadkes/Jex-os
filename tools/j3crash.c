@@ -3,7 +3,7 @@
  * @brief Crash simulator for the JexFS v3 journal and file writer.
  *
  * Purpose: prove that a transaction is all-or-nothing without booting
- * QEMU.  Three scenarios run:
+ * QEMU.  Ten scenarios run:
  *
  *   1. A two-block superblock generation bump is logged, then copied back
  *      into a scratch image one byte-range at a time.  Replay must leave
@@ -14,12 +14,35 @@
  *   3. jexfs3_image_create_file() and jexfs3_image_unlink_file() change
  *      the directory and the inode bitmap.  Reboot replay must leave the
  *      file absent and complete, or present with its old contents.
+ *   4. jexfs3_image_write_file() appends to a file and overwrites a range
+ *      in the middle of another.  The recomposition must replay to the
+ *      old file or the complete new one, never to a spliced-in-between
+ *      state.
+ *   5. jexfs3_image_create_dir() and jexfs3_image_unlink_dir() add and
+ *      remove a directory and its "." and ".." block.  Reboot replay must
+ *      leave it absent or complete, with the parent link count agreeing.
+ *   6. jexfs3_image_create_file() into the full growth/ directory appends
+ *      a data block.  Reboot replay must leave the one-block directory or
+ *      the complete two-block one with the new file.
+ *   7. jexfs3_image_rename() renames a file in place and moves a directory
+ *      between parents.  Replay must leave the inode at exactly one name,
+ *      with the directory's ".." naming the surviving parent.
+ *   8. With --depth2, jexfs3_image_replace_file() rewrites a file whose
+ *      260 extents need a root and two leaves.  Replay must leave the old
+ *      tree or the complete new file, with every freed block back in the
+ *      bitmap.
+ *   9. With --hash, jexfs3_image_create_file() adds an entry to a hashed
+ *      directory.  Replay must leave the old directory with its index
+ *      intact or the complete new one with the index block freed.
+ *  10. jexfs3_image_truncate_file() shortens a file through the same
+ *      recomposition and replacement path.  Replay must leave the old
+ *      file or the complete shortened one.
  *
  * All scenarios use the same journal and writer code the kernel uses,
  * so they test the real rules rather than a model of them.
  *
  * Usage:
- *   j3crash <image.img> [--out DIR]
+ *   j3crash <image.img> [--out DIR] [--depth2] [--hash]
  *
  * With --out, every replayed image is written to DIR so jexfsck3 can
  * verify the whole filesystem, not just one inode.
@@ -41,6 +64,8 @@ static uint32_t total_blocks;
 static struct jexfs3_superblock sb;
 static const char *out_dir;
 static uint8_t *txn_sb;
+static int depth2_only;
+static int hash_only;
 static int failures;
 static int cases;
 
@@ -338,15 +363,32 @@ static int inode_at(const uint8_t *img, uint32_t index,
     return 0;
 }
 
+/* map_leaf - find a data extent covering logical in one extent block. */
+static int map_leaf(const struct jexfs3_extent_block *eb, uint32_t logical,
+                    uint32_t *physical)
+{
+    for (uint32_t i = 0; i < eb->count; i++) {
+        const struct jexfs3_extent *ext = &eb->entries[i];
+
+        if (logical >= ext->logical &&
+            (uint64_t)logical < (uint64_t)ext->logical + ext->length) {
+            *physical = ext->physical + (logical - ext->logical);
+            return 0;
+        }
+    }
+    return -1;
+}
+
 static int inode_block_for(const uint8_t *img,
                            const struct jexfs3_inode *inode,
                            uint32_t logical, uint32_t *physical)
 {
+    uint8_t root[JEXFS3_BLOCK_SIZE];
     uint8_t leaf[JEXFS3_BLOCK_SIZE];
-    uint32_t i;
+    const struct jexfs3_extent_block *eb;
 
     if (inode->extent_depth == 0) {
-        for (i = 0; i < inode->extent_count; i++) {
+        for (uint32_t i = 0; i < inode->extent_count; i++) {
             const struct jexfs3_extent *ext = &inode->inline_extents[i];
 
             if (logical >= ext->logical &&
@@ -357,69 +399,102 @@ static int inode_block_for(const uint8_t *img,
         }
         return -1;
     }
-    if (inode->extent_depth != 1 ||
-        inode->extent_root >= total_blocks)
+    if (inode->extent_depth > 2 || inode->extent_root >= total_blocks)
         return -1;
-    memcpy(leaf, img + (size_t)inode->extent_root * JEXFS3_BLOCK_SIZE,
-           JEXFS3_BLOCK_SIZE);
-    {
-        const struct jexfs3_extent_block *eb =
-            (const struct jexfs3_extent_block *)leaf;
 
+    if (inode->extent_depth == 1) {
+        memcpy(leaf, img + (size_t)inode->extent_root * JEXFS3_BLOCK_SIZE,
+               JEXFS3_BLOCK_SIZE);
+        eb = (const struct jexfs3_extent_block *)leaf;
         if (eb->magic != JEXFS3_EXTENT_MAGIC || eb->depth != 1 ||
-            eb->count > JEXFS3_EXTENT_ENTRIES)
+            eb->count == 0 || eb->count > JEXFS3_EXTENT_ENTRIES)
             return -1;
-        for (i = 0; i < eb->count; i++) {
-            const struct jexfs3_extent *ext = &eb->entries[i];
+        return map_leaf(eb, logical, physical);
+    }
 
-            if (logical >= ext->logical &&
-                (uint64_t)logical < (uint64_t)ext->logical + ext->length) {
-                *physical = ext->physical + (logical - ext->logical);
-                return 0;
+    memcpy(root, img + (size_t)inode->extent_root * JEXFS3_BLOCK_SIZE,
+           JEXFS3_BLOCK_SIZE);
+    eb = (const struct jexfs3_extent_block *)root;
+    if (eb->magic != JEXFS3_EXTENT_MAGIC || eb->depth != 2 ||
+        eb->count == 0 || eb->count > JEXFS3_EXTENT_ENTRIES)
+        return -1;
+    {
+        uint32_t leaf_block = 0;
+
+        for (uint32_t i = 0; i < eb->count; i++) {
+            const struct jexfs3_extent *inner = &eb->entries[i];
+
+            if (inner->physical >= total_blocks)
+                return -1;
+            if (logical >= inner->logical &&
+                (uint64_t)logical < (uint64_t)inner->logical + inner->length) {
+                leaf_block = inner->physical;
+                break;
             }
         }
+        if (leaf_block == 0)
+            return -1;
+        memcpy(leaf, img + (size_t)leaf_block * JEXFS3_BLOCK_SIZE,
+               JEXFS3_BLOCK_SIZE);
+        eb = (const struct jexfs3_extent_block *)leaf;
+        if (eb->magic != JEXFS3_EXTENT_MAGIC || eb->depth != 1 ||
+            eb->count == 0 || eb->count > JEXFS3_EXTENT_ENTRIES)
+            return -1;
     }
-    return -1;
+    return map_leaf(eb, logical, physical);
 }
 
 /*
- * find_file_inode - resolve a name in the root directory.
+ * find_dir_entry - resolve a name anywhere in a directory's data blocks.
  *
- * The test image's root directory fits one block; this is a test helper,
- * not a general path walker.
+ * A grown directory keeps its original entries in block 0 and puts the new
+ * one in the appended block, so a root-only, one-block scan is not enough.
  */
-static uint32_t find_file_inode(const uint8_t *img, const char *name)
+static uint32_t find_dir_entry(const uint8_t *img, uint32_t dir_inode,
+                               const char *name)
 {
-    struct jexfs3_inode root;
+    struct jexfs3_inode dir;
     uint8_t block[JEXFS3_BLOCK_SIZE];
-    uint64_t pos = 0;
-    uint64_t limit;
-    uint32_t physical;
+    uint64_t blocks;
+    uint32_t logical;
 
-    if (inode_at(img, sb.root_inode, &root) != 0)
+    if (inode_at(img, dir_inode, &dir) != 0)
         return 0;
-    if ((root.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_DIR)
+    if ((dir.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_DIR)
         return 0;
-    if (inode_block_for(img, &root, 0, &physical) != 0)
-        return 0;
-    memcpy(block, img + (size_t)physical * JEXFS3_BLOCK_SIZE,
-           JEXFS3_BLOCK_SIZE);
+    blocks = (dir.size + JEXFS3_BLOCK_SIZE - 1u) / JEXFS3_BLOCK_SIZE;
+    for (logical = 0; logical < blocks; logical++) {
+        uint64_t pos = 0;
+        uint64_t limit = JEXFS3_BLOCK_SIZE;
+        uint32_t physical;
 
-    limit = root.size < JEXFS3_BLOCK_SIZE ? root.size : JEXFS3_BLOCK_SIZE;
-    while (pos + JEXFS3_DIRENT_MIN <= limit) {
-        const struct jexfs3_dirent *de =
-            (const struct jexfs3_dirent *)(block + pos);
-
-        if (de->rec_len < JEXFS3_DIRENT_MIN || pos + de->rec_len > limit)
+        if (inode_block_for(img, &dir, logical, &physical) != 0)
             return 0;
-        if (de->name_len != 0 &&
-            de->name_len <= de->rec_len - JEXFS3_DIRENT_MIN &&
-            de->name_len == strlen(name) &&
-            memcmp(de->name, name, de->name_len) == 0)
-            return de->inode;
-        pos += de->rec_len;
+        memcpy(block, img + (size_t)physical * JEXFS3_BLOCK_SIZE,
+               JEXFS3_BLOCK_SIZE);
+        if (logical + 1u == blocks && dir.size % JEXFS3_BLOCK_SIZE != 0)
+            limit = dir.size % JEXFS3_BLOCK_SIZE;
+        while (pos + JEXFS3_DIRENT_MIN <= limit) {
+            const struct jexfs3_dirent *de =
+                (const struct jexfs3_dirent *)(block + pos);
+
+            if (de->rec_len < JEXFS3_DIRENT_MIN ||
+                pos + de->rec_len > limit)
+                return 0;
+            if (de->name_len != 0 &&
+                de->name_len <= de->rec_len - JEXFS3_DIRENT_MIN &&
+                de->name_len == strlen(name) &&
+                memcmp(de->name, name, de->name_len) == 0)
+                return de->inode;
+            pos += de->rec_len;
+        }
     }
     return 0;
+}
+
+static uint32_t find_file_inode(const uint8_t *img, const char *name)
+{
+    return find_dir_entry(img, sb.root_inode, name);
 }
 
 static int read_file_meta(const uint8_t *img, uint32_t index,
@@ -433,6 +508,49 @@ static int read_file_meta(const uint8_t *img, uint32_t index,
         return -1;
     *size = inode.size;
     *crc = inode.data_crc;
+    return 0;
+}
+
+static int read_dir_meta(const uint8_t *img, uint32_t index,
+                         uint64_t *size, uint32_t *crc)
+{
+    struct jexfs3_inode inode;
+
+    if (inode_at(img, index, &inode) != 0)
+        return -1;
+    if ((inode.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_DIR)
+        return -1;
+    *size = inode.size;
+    *crc = inode.data_crc;
+    return 0;
+}
+
+static int read_file_bytes(const uint8_t *img, uint32_t index,
+                           uint8_t *buf, uint64_t size)
+{
+    struct jexfs3_inode inode;
+    uint32_t blocks;
+    uint32_t i;
+
+    if (inode_at(img, index, &inode) != 0)
+        return -1;
+    if ((inode.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_FILE)
+        return -1;
+    if (size > inode.size)
+        return -1;
+
+    blocks = (uint32_t)((size + JEXFS3_BLOCK_SIZE - 1u) / JEXFS3_BLOCK_SIZE);
+    for (i = 0; i < blocks; i++) {
+        uint64_t off = (uint64_t)i * JEXFS3_BLOCK_SIZE;
+        uint64_t left = size - off;
+        uint32_t chunk = left > JEXFS3_BLOCK_SIZE
+                         ? JEXFS3_BLOCK_SIZE : (uint32_t)left;
+        uint32_t physical;
+
+        if (inode_block_for(img, &inode, i, &physical) != 0)
+            return -1;
+        memcpy(buf + off, img + (size_t)physical * JEXFS3_BLOCK_SIZE, chunk);
+    }
     return 0;
 }
 
@@ -501,24 +619,83 @@ static void crash_free(void *ptr)
 
 static uint8_t write_payload[3u * JEXFS3_BLOCK_SIZE + 123u];
 
-static void check_write_case(uint32_t budget, uint32_t inode,
-                             uint64_t old_size, uint32_t old_crc,
-                             uint64_t new_size, uint32_t new_crc,
-                             uint32_t *done_out)
+/*
+ * finish_write_case - replay what survived, require old-or-new, report.
+ *
+ * Shared by the replacement and offset-write scenarios: both end with a
+ * journal that either committed or did not, so the inode must carry
+ * exactly the old metadata or exactly the new metadata.
+ */
+static void finish_write_case(const char *label, uint32_t budget,
+                              uint32_t inode, uint64_t old_size,
+                              uint32_t old_crc, uint64_t new_size,
+                              uint32_t new_crc, uint8_t *crash,
+                              int write_rc)
 {
-    uint8_t *crash = (uint8_t *)malloc(image_size);
     struct crash_call call;
-    struct jexfs3_write_io wio;
     struct jexfs3_journal_io jio;
     struct jexfs3_journal_info info;
     uint64_t size = 0;
     uint32_t crc = 0;
     char path[1024];
-    int write_rc;
     int replay_rc;
     int meta_rc;
     int is_old;
     int is_new;
+
+    call.img = crash;
+    call.budget = 0;
+    call.done = 0;
+
+    jio.read_block = crash_read_block;
+    jio.write_block = crash_image_write;
+    jio.flush = crash_flush;
+    jio.ctx = &call;
+
+    replay_rc = jexfs3_journal_replay(&sb, &jio, &info);
+    meta_rc = read_file_meta(crash, inode, &size, &crc);
+    is_old = meta_rc == 0 && size == old_size && crc == old_crc;
+    is_new = meta_rc == 0 && size == new_size && crc == new_crc;
+
+    cases++;
+    if (replay_rc != 0) {
+        fprintf(stderr, "  FAIL %s budget=%u: replay returned %d\n",
+                label, budget, replay_rc);
+        failures++;
+    } else if (meta_rc != 0) {
+        fprintf(stderr, "  FAIL %s budget=%u: inode unreadable after replay\n",
+                label, budget);
+        failures++;
+    } else if (!is_old && !is_new) {
+        fprintf(stderr, "  FAIL %s budget=%u: inode is neither old nor new\n",
+                label, budget);
+        failures++;
+    } else if (write_rc == 0 && !is_new) {
+        fprintf(stderr, "  FAIL %s budget=%u: success kept the old file\n",
+                label, budget);
+        failures++;
+    }
+
+    if (out_dir) {
+        snprintf(path, sizeof(path), "%s/%s-%03d-%05u.img",
+                 out_dir, label, cases, budget);
+        write_image(path, crash);
+    }
+    printf("  %s budget %6u: %s%s\n", label, budget,
+           is_new ? "new file" : "old file",
+           write_rc == 0 ? " (complete)" : "");
+}
+
+static void check_write_case_payload(uint32_t budget, uint32_t inode,
+                                     const uint8_t *payload, uint64_t length,
+                                     uint64_t old_size, uint32_t old_crc,
+                                     uint64_t new_size, uint32_t new_crc,
+                                     uint32_t *done_out, const char *label)
+{
+    uint8_t *crash = (uint8_t *)malloc(image_size);
+    struct crash_call call;
+    struct jexfs3_write_io wio;
+    int write_rc;
 
     if (!crash)
         die("out of memory for a write crash image");
@@ -535,48 +712,240 @@ static void check_write_case(uint32_t budget, uint32_t inode,
     wio.free = crash_free;
     wio.ctx = &call;
 
-    write_rc = jexfs3_image_replace_file(&sb, &wio, inode, write_payload,
-                                         sizeof(write_payload));
+    write_rc = jexfs3_image_replace_file(&sb, &wio, inode, payload, length);
     if (done_out)
         *done_out = call.done;
+
+    finish_write_case(label, budget, inode, old_size, old_crc, new_size,
+                      new_crc, crash, write_rc);
+    free(crash);
+}
+
+static void check_write_case(uint32_t budget, uint32_t inode,
+                             uint64_t old_size, uint32_t old_crc,
+                             uint64_t new_size, uint32_t new_crc,
+                             uint32_t *done_out)
+{
+    check_write_case_payload(budget, inode, write_payload,
+                             sizeof(write_payload), old_size, old_crc,
+                             new_size, new_crc, done_out, "write");
+}
+
+/*
+ * Truncate recomposes the kept prefix and then replaces the file, so the
+ * same old-or-new check applies at every write boundary.
+ */
+static void check_truncate_case(uint32_t budget, uint32_t inode,
+                                uint64_t old_size, uint32_t old_crc,
+                                uint64_t new_size, uint32_t new_crc,
+                                uint32_t *done_out)
+{
+    uint8_t *crash = (uint8_t *)malloc(image_size);
+    struct crash_call call;
+    struct jexfs3_write_io wio;
+    int write_rc;
+
+    if (!crash)
+        die("out of memory for a truncate crash image");
+    memcpy(crash, base, image_size);
+
+    call.img = crash;
+    call.budget = budget;
+    call.done = 0;
+
+    wio.read_block = crash_read_block;
+    wio.write_block = crash_write_limited;
+    wio.flush = crash_flush;
+    wio.alloc = crash_alloc;
+    wio.free = crash_free;
+    wio.ctx = &call;
+
+    write_rc = jexfs3_image_truncate_file(&sb, &wio, inode, new_size);
+    if (done_out)
+        *done_out = call.done;
+
+    finish_write_case("truncate", budget, inode, old_size, old_crc,
+                      new_size, new_crc, crash, write_rc);
+    free(crash);
+}
+
+/*
+ * check_hash_create - create a file in a hashed directory at each write
+ * boundary.  Replay must leave the old directory (hash index intact) or
+ * the complete new one (index dropped, its block freed).  The saved images
+ * are handed to jexfsck3 --replay by the Makefile.
+ */
+static uint32_t check_hash_create_case(uint32_t budget, uint32_t parent)
+{
+    uint8_t *crash = (uint8_t *)malloc(image_size);
+    struct crash_call call;
+    struct jexfs3_write_io wio;
+    struct jexfs3_journal_io jio;
+    struct jexfs3_journal_info info;
+    struct jexfs3_inode dir;
+    uint32_t created = 0;
+    int dir_ok;
+    uint32_t found;
+    char path[1024];
+    int write_rc;
+    int replay_rc;
+
+    if (!crash)
+        die("out of memory for a hash crash image");
+    memcpy(crash, base, image_size);
+
+    call.img = crash;
+    call.budget = budget;
+    call.done = 0;
+
+    wio.read_block = crash_read_block;
+    wio.write_block = crash_write_limited;
+    wio.flush = crash_flush;
+    wio.alloc = crash_alloc;
+    wio.free = crash_free;
+    wio.ctx = &call;
+    write_rc = jexfs3_image_create_file(&sb, &wio, parent, "hashnew.txt",
+                                        &created);
 
     jio.read_block = crash_read_block;
     jio.write_block = crash_image_write;
     jio.flush = crash_flush;
     jio.ctx = &call;
-
     replay_rc = jexfs3_journal_replay(&sb, &jio, &info);
-    meta_rc = read_file_meta(crash, inode, &size, &crc);
-    is_old = meta_rc == 0 && size == old_size && crc == old_crc;
-    is_new = meta_rc == 0 && size == new_size && crc == new_crc;
 
+    found = find_dir_entry(crash, parent, "hashnew.txt");
     cases++;
+    memset(&dir, 0, sizeof(dir));
+    dir_ok = inode_at(crash, parent, &dir) == 0;
+
     if (replay_rc != 0) {
-        fprintf(stderr, "  FAIL write budget=%u: replay returned %d\n",
+        fprintf(stderr, "  FAIL hashcreate budget=%u: replay %d\n",
                 budget, replay_rc);
         failures++;
-    } else if (meta_rc != 0) {
-        fprintf(stderr, "  FAIL write budget=%u: inode unreadable after replay\n",
+    } else if (!dir_ok) {
+        fprintf(stderr, "  FAIL hashcreate budget=%u: parent unreadable\n",
                 budget);
         failures++;
-    } else if (!is_old && !is_new) {
-        fprintf(stderr, "  FAIL write budget=%u: inode is neither old nor new\n",
+    } else if (write_rc == 0 && found == 0) {
+        fprintf(stderr, "  FAIL hashcreate budget=%u: success left no file\n",
                 budget);
         failures++;
-    } else if (write_rc == 0 && !is_new) {
-        fprintf(stderr, "  FAIL write budget=%u: success kept the old file\n",
+    } else if (found && dir.dir_hash_root != 0) {
+        fprintf(stderr, "  FAIL hashcreate budget=%u: stale hash index\n",
+                budget);
+        failures++;
+    } else if (!found && write_rc != 0 && dir.dir_hash_root == 0) {
+        fprintf(stderr, "  FAIL hashcreate budget=%u: index lost with no file\n",
                 budget);
         failures++;
     }
 
     if (out_dir) {
-        snprintf(path, sizeof(path), "%s/write-%03d-%05u.img",
+        snprintf(path, sizeof(path), "%s/hashcreate-%03d-%05u.img",
                  out_dir, cases, budget);
         write_image(path, crash);
     }
-    printf("  write budget %6u: %s%s\n", budget,
-           is_new ? "new file" : "old file",
+    printf("  hashcreate budget %6u: %s%s%s\n", budget,
+           found ? "file present" : "no file",
+           dir.dir_hash_root ? " (index intact)" : " (index dropped)",
            write_rc == 0 ? " (complete)" : "");
+    free(crash);
+    return call.done;
+}
+
+static void check_hash_create(void)
+{
+    uint32_t parent = find_dir_entry(base, sb.root_inode, "hash");
+    uint32_t total;
+    struct jexfs3_inode dir;
+
+    if (parent == 0)
+        die("hash test directory not found");
+    if (inode_at(base, parent, &dir) != 0 || dir.dir_hash_root == 0)
+        die("hash test directory has no index");
+
+    printf("j3crash: hash path, parent inode %u\n", parent);
+    total = check_hash_create_case(UINT32_MAX, parent);
+    printf("j3crash: hash create uses %u block writes\n", total);
+    for (uint32_t n = 0; n < total; n++)
+        check_hash_create_case(n, parent);
+}
+
+/*
+ * check_depth2_replace - crash a rewrite of a depth-2 file.
+ *
+ * The old file needs a root and two leaves.  Replacement must read them,
+ * free them and rebuild the contents as inline extents; every replay must
+ * leave either the old tree or the complete small file.
+ */
+static void check_depth2_replace(void)
+{
+    static uint8_t payload[2u * JEXFS3_BLOCK_SIZE + 77u];
+    uint32_t inode = find_file_inode(base, "deep.bin");
+    uint64_t old_size;
+    uint32_t old_crc;
+    uint32_t new_crc;
+    uint32_t total = 0;
+
+    if (inode == 0)
+        die("depth-2 test file not found in the image");
+    if (read_file_meta(base, inode, &old_size, &old_crc) != 0)
+        die("depth-2 test inode is unreadable");
+    for (uint32_t i = 0; i < sizeof(payload); i++)
+        payload[i] = (uint8_t)(0x31u + i * 5u);
+    new_crc = jexfs3_crc32c(0, payload, sizeof(payload));
+
+    printf("j3crash: depth-2 path, inode %u, %llu -> %zu bytes\n",
+           inode, (unsigned long long)old_size, sizeof(payload));
+    check_write_case_payload(UINT32_MAX, inode, payload, sizeof(payload),
+                             old_size, old_crc, sizeof(payload), new_crc,
+                             &total, "d2write");
+    printf("j3crash: depth-2 write path uses %u block writes\n", total);
+    for (uint32_t n = 0; n < total; n++)
+        check_write_case_payload(n, inode, payload, sizeof(payload),
+                                 old_size, old_crc, sizeof(payload), new_crc,
+                                 NULL, "d2write");
+}
+
+/*
+ * check_offset_case - crash an append or a middle overwrite.
+ *
+ * The expected new contents are recomposed by the caller from the bytes
+ * the image holds, so the check does not trust the writer's own splice.
+ */
+static void check_offset_case(uint32_t budget, uint32_t inode,
+                              const uint8_t *payload, uint64_t payload_len,
+                              uint64_t offset, uint64_t old_size,
+                              uint32_t old_crc, uint64_t new_size,
+                              uint32_t new_crc, uint32_t *done_out)
+{
+    uint8_t *crash = (uint8_t *)malloc(image_size);
+    struct crash_call call;
+    struct jexfs3_write_io wio;
+    int write_rc;
+
+    if (!crash)
+        die("out of memory for an offset crash image");
+    memcpy(crash, base, image_size);
+
+    call.img = crash;
+    call.budget = budget;
+    call.done = 0;
+
+    wio.read_block = crash_read_block;
+    wio.write_block = crash_write_limited;
+    wio.flush = crash_flush;
+    wio.alloc = crash_alloc;
+    wio.free = crash_free;
+    wio.ctx = &call;
+
+    write_rc = jexfs3_image_write_file(&sb, &wio, inode, payload,
+                                       payload_len, offset);
+    if (done_out)
+        *done_out = call.done;
+
+    finish_write_case("owrite", budget, inode, old_size, old_crc, new_size,
+                      new_crc, crash, write_rc);
     free(crash);
 }
 
@@ -725,6 +1094,344 @@ static void check_unlink_case(uint32_t budget, uint32_t inode,
     free(crash);
 }
 
+/*
+ * Directory crash scenarios: mkdir allocates one data block holding "."
+ * and ".." plus an inode and an entry; rmdir releases them.  Replay must
+ * leave the entry absent or the complete directory, and the host verifier
+ * checks the parent's link count on every resulting image.
+ */
+static void check_mkdir_case(uint32_t budget, uint32_t *done_out)
+{
+    uint8_t *crash = (uint8_t *)malloc(image_size);
+    struct crash_call call;
+    struct jexfs3_write_io wio;
+    struct jexfs3_journal_io jio;
+    struct jexfs3_journal_info info;
+    uint32_t created = 0;
+    uint32_t found;
+    uint64_t size = 0;
+    uint32_t crc = 0;
+    char path[1024];
+    int write_rc;
+    int replay_rc;
+    int meta_rc;
+
+    if (!crash)
+        die("out of memory for a mkdir crash image");
+    memcpy(crash, base, image_size);
+
+    call.img = crash;
+    call.budget = budget;
+    call.done = 0;
+
+    wio.read_block = crash_read_block;
+    wio.write_block = crash_write_limited;
+    wio.flush = crash_flush;
+    wio.alloc = crash_alloc;
+    wio.free = crash_free;
+    wio.ctx = &call;
+    write_rc = jexfs3_image_create_dir(&sb, &wio, sb.root_inode, "newdir",
+                                       &created);
+    if (done_out)
+        *done_out = call.done;
+
+    jio.read_block = crash_read_block;
+    jio.write_block = crash_image_write;
+    jio.flush = crash_flush;
+    jio.ctx = &call;
+    replay_rc = jexfs3_journal_replay(&sb, &jio, &info);
+
+    found = find_file_inode(crash, "newdir");
+    meta_rc = found ? read_dir_meta(crash, found, &size, &crc) : -1;
+
+    cases++;
+    if (replay_rc != 0) {
+        fprintf(stderr, "  FAIL mkdir budget=%u: replay returned %d\n",
+                budget, replay_rc);
+        failures++;
+    } else if (found == 0 && write_rc == 0) {
+        fprintf(stderr, "  FAIL mkdir budget=%u: success left no entry\n",
+                budget);
+        failures++;
+    } else if (found != 0 &&
+               (meta_rc != 0 || size != JEXFS3_BLOCK_SIZE ||
+                (created != 0 && found != created))) {
+        fprintf(stderr, "  FAIL mkdir budget=%u: incomplete directory\n",
+                budget);
+        failures++;
+    }
+
+    if (out_dir) {
+        snprintf(path, sizeof(path), "%s/mkdir-%03d-%05u.img",
+                 out_dir, cases, budget);
+        write_image(path, crash);
+    }
+    printf("  mkdir budget %6u: %s%s\n", budget,
+           found ? "directory present" : "no directory",
+           write_rc == 0 ? " (complete)" : "");
+    free(crash);
+}
+
+static void check_rmdir_case(uint32_t budget, uint32_t inode,
+                             uint64_t old_size, uint32_t old_crc,
+                             uint32_t *done_out)
+{
+    uint8_t *crash = (uint8_t *)malloc(image_size);
+    struct crash_call call;
+    struct jexfs3_write_io wio;
+    struct jexfs3_journal_io jio;
+    struct jexfs3_journal_info info;
+    uint32_t found;
+    uint64_t size = 0;
+    uint32_t crc = 0;
+    char path[1024];
+    int write_rc;
+    int replay_rc;
+    int meta_rc;
+    int is_old;
+
+    if (!crash)
+        die("out of memory for a rmdir crash image");
+    memcpy(crash, base, image_size);
+
+    call.img = crash;
+    call.budget = budget;
+    call.done = 0;
+
+    wio.read_block = crash_read_block;
+    wio.write_block = crash_write_limited;
+    wio.flush = crash_flush;
+    wio.alloc = crash_alloc;
+    wio.free = crash_free;
+    wio.ctx = &call;
+    write_rc = jexfs3_image_unlink_dir(&sb, &wio, sb.root_inode, "newdir");
+    if (done_out)
+        *done_out = call.done;
+
+    jio.read_block = crash_read_block;
+    jio.write_block = crash_image_write;
+    jio.flush = crash_flush;
+    jio.ctx = &call;
+    replay_rc = jexfs3_journal_replay(&sb, &jio, &info);
+
+    found = find_file_inode(crash, "newdir");
+    meta_rc = found ? read_dir_meta(crash, found, &size, &crc) : -1;
+    is_old = found != 0 && meta_rc == 0 && found == inode &&
+             size == old_size && crc == old_crc;
+
+    cases++;
+    if (replay_rc != 0) {
+        fprintf(stderr, "  FAIL rmdir budget=%u: replay returned %d\n",
+                budget, replay_rc);
+        failures++;
+    } else if (found != 0 && (!is_old || write_rc == 0)) {
+        fprintf(stderr, "  FAIL rmdir budget=%u: directory survived\n",
+                budget);
+        failures++;
+    }
+
+    if (out_dir) {
+        snprintf(path, sizeof(path), "%s/rmdir-%03d-%05u.img",
+                 out_dir, cases, budget);
+        write_image(path, crash);
+    }
+    printf("  rmdir budget %6u: %s%s\n", budget,
+           found ? "directory present" : "no directory",
+           write_rc == 0 ? " (complete)" : "");
+    free(crash);
+}
+
+/*
+ * Directory-growth crash scenario: create a file in the empty growth/
+ * directory.  The only way that create can succeed is by appending a data
+ * block, so replay must leave either the old one-block directory with no
+ * entry or the complete two-block directory with the new file.  The
+ * appended data block is written before the metadata commit, so it is
+ * unreferenced if the transaction never commits.
+ */
+static void check_growth_case(uint32_t budget, uint32_t growth_inode,
+                              uint64_t old_size, uint32_t old_crc,
+                              uint32_t *done_out)
+{
+    uint8_t *crash = (uint8_t *)malloc(image_size);
+    struct crash_call call;
+    struct jexfs3_write_io wio;
+    struct jexfs3_journal_io jio;
+    struct jexfs3_journal_info info;
+    char name[JEXFS3_NAME_MAX + 1];
+    uint32_t created = 0;
+    uint32_t found;
+    uint64_t size = 0;
+    uint64_t file_size = 0;
+    uint32_t crc = 0;
+    uint32_t file_crc = 0;
+    char path[1024];
+    int write_rc;
+    int replay_rc;
+    int meta_rc;
+    int is_old;
+    int is_new;
+
+    if (!crash)
+        die("out of memory for a growth crash image");
+    memcpy(crash, base, image_size);
+    memset(name, 'z', JEXFS3_NAME_MAX);
+    name[JEXFS3_NAME_MAX] = '\0';
+
+    call.img = crash;
+    call.budget = budget;
+    call.done = 0;
+
+    wio.read_block = crash_read_block;
+    wio.write_block = crash_write_limited;
+    wio.flush = crash_flush;
+    wio.alloc = crash_alloc;
+    wio.free = crash_free;
+    wio.ctx = &call;
+    write_rc = jexfs3_image_create_file(&sb, &wio, growth_inode,
+                                        name, &created);
+    if (done_out)
+        *done_out = call.done;
+
+    jio.read_block = crash_read_block;
+    jio.write_block = crash_image_write;
+    jio.flush = crash_flush;
+    jio.ctx = &call;
+    replay_rc = jexfs3_journal_replay(&sb, &jio, &info);
+
+    found = find_dir_entry(crash, growth_inode, name);
+    meta_rc = read_dir_meta(crash, growth_inode, &size, &crc);
+    is_old = meta_rc == 0 && size == old_size && crc == old_crc &&
+             found == 0;
+    is_new = meta_rc == 0 && size == old_size + JEXFS3_BLOCK_SIZE &&
+             found != 0 && (created == 0 || found == created) &&
+             read_file_meta(crash, found, &file_size, &file_crc) == 0 &&
+             file_size == 0;
+
+    cases++;
+    if (replay_rc != 0) {
+        fprintf(stderr, "  FAIL growth budget=%u: replay returned %d\n",
+                budget, replay_rc);
+        failures++;
+    } else if (!is_old && !is_new) {
+        fprintf(stderr,
+                "  FAIL growth budget=%u: torn directory (size=%llu crc=%u "
+                "entry=%u write_rc=%d)\n",
+                budget, (unsigned long long)size, crc, found, write_rc);
+        failures++;
+    } else if (write_rc == 0 && !is_new) {
+        fprintf(stderr, "  FAIL growth budget=%u: success left no file\n",
+                budget);
+        failures++;
+    }
+
+    if (out_dir) {
+        snprintf(path, sizeof(path), "%s/growth-%03d-%05u.img",
+                 out_dir, cases, budget);
+        write_image(path, crash);
+    }
+    printf("  growth budget %6u: %s\n", budget,
+           is_new ? "complete grown directory" : "old directory");
+    free(crash);
+}
+
+/*
+ * Rename crash scenario: a rename never moves data blocks, so replay must
+ * leave the source entry with its old inode or the target entry with that
+ * same inode, never both and never neither.  For a directory the ".."
+ * entry must agree with whichever parent survived.
+ */
+static void check_rename_case(uint32_t budget, uint32_t old_parent,
+                              const char *old_name, uint32_t new_parent,
+                              const char *new_name, uint32_t subject,
+                              int is_dir, uint64_t old_size,
+                              uint32_t old_crc, uint32_t *done_out)
+{
+    uint8_t *crash = (uint8_t *)malloc(image_size);
+    struct crash_call call;
+    struct jexfs3_write_io wio;
+    struct jexfs3_journal_io jio;
+    struct jexfs3_journal_info info;
+    uint32_t old_found;
+    uint32_t new_found;
+    uint32_t parent = 0;
+    uint64_t size = 0;
+    uint32_t crc = 0;
+    char path[1024];
+    int write_rc;
+    int replay_rc;
+    int meta_rc;
+    int old_state;
+    int new_state;
+
+    if (!crash)
+        die("out of memory for a rename crash image");
+    memcpy(crash, base, image_size);
+
+    call.img = crash;
+    call.budget = budget;
+    call.done = 0;
+
+    wio.read_block = crash_read_block;
+    wio.write_block = crash_write_limited;
+    wio.flush = crash_flush;
+    wio.alloc = crash_alloc;
+    wio.free = crash_free;
+    wio.ctx = &call;
+    write_rc = jexfs3_image_rename(&sb, &wio, old_parent, old_name,
+                                   new_parent, new_name);
+    if (done_out)
+        *done_out = call.done;
+
+    jio.read_block = crash_read_block;
+    jio.write_block = crash_image_write;
+    jio.flush = crash_flush;
+    jio.ctx = &call;
+    replay_rc = jexfs3_journal_replay(&sb, &jio, &info);
+
+    old_found = find_dir_entry(crash, old_parent, old_name);
+    new_found = find_dir_entry(crash, new_parent, new_name);
+    meta_rc = is_dir ? read_dir_meta(crash, subject, &size, &crc)
+                     : read_file_meta(crash, subject, &size, &crc);
+    if (is_dir)
+        parent = find_dir_entry(crash, subject, "..");
+
+    old_state = old_found == subject && new_found == 0 && meta_rc == 0 &&
+                size == old_size && crc == old_crc &&
+                (!is_dir || parent == old_parent);
+    /* Moving a directory edits its ".." dirent, so its data crc changes
+     * with the parent; the old state must still carry the original crc. */
+    new_state = new_found == subject && old_found == 0 && meta_rc == 0 &&
+                size == old_size && (!is_dir || crc != old_crc) &&
+                (is_dir || crc == old_crc) &&
+                (is_dir ? parent == new_parent : 1);
+
+    cases++;
+    if (replay_rc != 0) {
+        fprintf(stderr, "  FAIL rename budget=%u: replay returned %d\n",
+                budget, replay_rc);
+        failures++;
+    } else if (!old_state && !new_state) {
+        fprintf(stderr,
+                "  FAIL rename budget=%u: torn entry (old=%u new=%u rc=%d)\n",
+                budget, old_found, new_found, write_rc);
+        failures++;
+    } else if (write_rc == 0 && !new_state) {
+        fprintf(stderr, "  FAIL rename budget=%u: success lost the new name\n",
+                budget);
+        failures++;
+    }
+
+    if (out_dir) {
+        snprintf(path, sizeof(path), "%s/rename-%03d-%05u.img",
+                 out_dir, cases, budget);
+        write_image(path, crash);
+    }
+    printf("  rename budget %6u: %s\n", budget,
+           new_state ? "new name" : "old name");
+    free(crash);
+}
+
 int main(int argc, char **argv)
 {
     uint32_t targets[2];
@@ -734,11 +1441,23 @@ int main(int argc, char **argv)
     int index = 0;
 
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <image.img> [--out DIR]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <image.img> [--out DIR] [--depth2] [--hash]\n",
+                argv[0]);
         return 1;
     }
-    if (argc >= 4 && strcmp(argv[2], "--out") == 0)
-        out_dir = argv[3];
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--out") == 0 && i + 1 < argc)
+            out_dir = argv[++i];
+        else if (strcmp(argv[i], "--depth2") == 0)
+            depth2_only = 1;
+        else if (strcmp(argv[i], "--hash") == 0)
+            hash_only = 1;
+        else {
+            fprintf(stderr, "Usage: %s <image.img> [--out DIR] [--depth2] [--hash]\n",
+                    argv[0]);
+            return 1;
+        }
+    }
     if (out_dir) {
         struct stat st;
         if (stat(out_dir, &st) != 0 || !S_ISDIR(st.st_mode))
@@ -748,6 +1467,17 @@ int main(int argc, char **argv)
         die("cannot read image");
     if (check_superblock() != 0)
         die("not a v3 image or no journal");
+
+    if (depth2_only) {
+        check_depth2_replace();
+        printf("j3crash: %u case(s), %d failure(s)\n", cases, failures);
+        return failures != 0;
+    }
+    if (hash_only) {
+        check_hash_create();
+        printf("j3crash: %u case(s), %d failure(s)\n", cases, failures);
+        return failures != 0;
+    }
 
     old_generation = sb.generation;
     new_generation = build_transaction(targets, data);
@@ -846,6 +1576,253 @@ int main(int argc, char **argv)
             for (uint32_t n = 0; n < total; n++)
                 check_unlink_case(n, inode, size, crc, NULL, names[f]);
         }
+    }
+
+    /*
+     * Fourth scenario: offset writes.  Append to hello.txt, then replace
+     * a range in the middle of data.bin.  The writer recomposes the file
+     * and runs the replacement path, so every crash budget must still
+     * replay to the old file or the complete new one.
+     */
+    {
+        static const char append_text[] = " appended by j3crash";
+        uint32_t inode = find_file_inode(base, "hello.txt");
+        uint64_t old_size;
+        uint32_t old_crc;
+        uint8_t old[4096];
+        uint8_t expected[8192];
+        uint64_t append_len = sizeof(append_text) - 1;
+        uint64_t new_size;
+        uint32_t new_crc;
+        uint32_t total = 0;
+
+        if (inode == 0 ||
+            read_file_meta(base, inode, &old_size, &old_crc) != 0)
+            die("offset test file not found in the image");
+        if (old_size + append_len > sizeof(expected))
+            die("offset test file is larger than expected");
+        if (read_file_bytes(base, inode, old, old_size) != 0)
+            die("cannot read the offset test file");
+        memcpy(expected, old, (size_t)old_size);
+        memcpy(expected + old_size, append_text, (size_t)append_len);
+        new_size = old_size + append_len;
+        new_crc = jexfs3_crc32c(0, expected, (uint32_t)new_size);
+
+        printf("j3crash: offset path, append to hello.txt inode %u, "
+               "%llu -> %llu bytes\n", inode,
+               (unsigned long long)old_size,
+               (unsigned long long)new_size);
+        check_offset_case(UINT32_MAX, inode, (const uint8_t *)append_text,
+                          append_len, old_size, old_size, old_crc,
+                          new_size, new_crc, &total);
+        printf("j3crash: offset append uses %u block writes\n", total);
+        for (uint32_t n = 0; n < total; n++)
+            check_offset_case(n, inode, (const uint8_t *)append_text,
+                              append_len, old_size, old_size, old_crc,
+                              new_size, new_crc, NULL);
+    }
+
+    {
+        uint32_t inode = find_file_inode(base, "inline.bin");
+        uint64_t old_size;
+        uint32_t old_crc;
+        uint64_t offset;
+        uint64_t payload_len = 5000;
+        uint8_t *old;
+        uint8_t *expected;
+        uint32_t new_crc;
+        uint32_t total = 0;
+
+        if (inode == 0 ||
+            read_file_meta(base, inode, &old_size, &old_crc) != 0)
+            die("overwrite test file not found in the image");
+        if (old_size < payload_len * 3)
+            die("overwrite test file is too small");
+        old = (uint8_t *)malloc((size_t)old_size);
+        expected = (uint8_t *)malloc((size_t)old_size);
+        if (!old || !expected)
+            die("out of memory for the overwrite scenario");
+        if (read_file_bytes(base, inode, old, old_size) != 0)
+            die("cannot read the overwrite test file");
+
+        offset = old_size / 3;
+        for (uint32_t i = 0; i < payload_len; i++)
+            write_payload[i] = (uint8_t)(0x30u + (i * 5u) % 0x50u);
+        memcpy(expected, old, (size_t)old_size);
+        memcpy(expected + offset, write_payload, (uint32_t)payload_len);
+        new_crc = jexfs3_crc32c(0, expected, (uint32_t)old_size);
+
+        printf("j3crash: offset path, overwrite inline.bin inode %u at %llu\n",
+               inode, (unsigned long long)offset);
+        check_offset_case(UINT32_MAX, inode, write_payload, payload_len,
+                          offset, old_size, old_crc, old_size, new_crc,
+                          &total);
+        printf("j3crash: offset overwrite uses %u block writes\n", total);
+        for (uint32_t n = 0; n < total; n++)
+            check_offset_case(n, inode, write_payload, payload_len, offset,
+                              old_size, old_crc, old_size, new_crc, NULL);
+        free(old);
+        free(expected);
+    }
+
+    /*
+     * Truncate uses the same replacement path: shorten hello.txt and
+     * require the old file or the complete shortened one at every crash
+     * boundary.
+     */
+    {
+        uint32_t inode = find_file_inode(base, "hello.txt");
+        uint64_t old_size;
+        uint32_t old_crc;
+        uint8_t old[4096];
+        uint64_t new_size;
+        uint32_t new_crc;
+        uint32_t total = 0;
+
+        if (inode == 0 ||
+            read_file_meta(base, inode, &old_size, &old_crc) != 0)
+            die("truncate test file not found in the image");
+        if (old_size < 2 || old_size > sizeof(old))
+            die("truncate test file has an unexpected size");
+        if (read_file_bytes(base, inode, old, old_size) != 0)
+            die("cannot read the truncate test file");
+        new_size = old_size / 2;
+        new_crc = jexfs3_crc32c(0, old, (uint32_t)new_size);
+
+        printf("j3crash: truncate path, hello.txt inode %u, "
+               "%llu -> %llu bytes\n", inode,
+               (unsigned long long)old_size,
+               (unsigned long long)new_size);
+        check_truncate_case(UINT32_MAX, inode, old_size, old_crc,
+                            new_size, new_crc, &total);
+        printf("j3crash: truncate path uses %u block writes\n", total);
+        for (uint32_t n = 0; n < total; n++)
+            check_truncate_case(n, inode, old_size, old_crc,
+                                new_size, new_crc, NULL);
+    }
+
+    /*
+     * Fifth scenario: directories.  mkdir writes one data block with "."
+     * and ".." and commits the inode, bitmaps, entry and the parent's
+     * raised link count.  rmdir releases the same state.  Every budget
+     * must replay to the old or the complete new directory state; the
+     * verifier then checks the link counts on each image.
+     */
+    {
+        uint32_t total = 0;
+
+        printf("j3crash: mkdir path, newdir in root\n");
+        check_mkdir_case(UINT32_MAX, &total);
+        printf("j3crash: mkdir path uses %u block writes\n", total);
+        for (uint32_t n = 0; n < total; n++)
+            check_mkdir_case(n, NULL);
+    }
+
+    {
+        struct jexfs3_write_io wio = {
+            image_read, image_write, NULL, crash_alloc, crash_free, base
+        };
+        uint32_t total = 0;
+        uint32_t inode;
+        uint32_t made = 0;
+        uint64_t size;
+        uint32_t crc;
+
+        if (jexfs3_image_create_dir(&sb, &wio, sb.root_inode, "newdir",
+                                    &made) != 0)
+            die("cannot create the rmdir test directory");
+        inode = find_file_inode(base, "newdir");
+        if (inode == 0 || inode != made ||
+            read_dir_meta(base, inode, &size, &crc) != 0)
+            die("rmdir test directory is unreadable");
+
+        printf("j3crash: rmdir path, newdir inode %u\n", inode);
+        check_rmdir_case(UINT32_MAX, inode, size, crc, &total);
+        printf("j3crash: rmdir path uses %u block writes\n", total);
+        for (uint32_t n = 0; n < total; n++)
+            check_rmdir_case(n, inode, size, crc, NULL);
+    }
+
+    /*
+     * Sixth scenario: directory growth.  growth/ is built with 15
+     * maximum-length names, leaving too little tail for a 255-character
+     * dirent, so the create path appends one block before logging the
+     * inode, bitmap and parent metadata.  Every budget must replay to the
+     * old directory or to a complete grown one.
+     */
+    {
+        uint32_t total = 0;
+        uint32_t growth_inode = find_file_inode(base, "growth");
+        uint64_t size;
+        uint32_t crc;
+
+        if (growth_inode == 0 ||
+            read_dir_meta(base, growth_inode, &size, &crc) != 0)
+            die("growth test directory not found in the image");
+
+        printf("j3crash: growth path, newfile.txt in growth/ inode %u\n",
+               growth_inode);
+        check_growth_case(UINT32_MAX, growth_inode, size, crc, &total);
+        printf("j3crash: growth path uses %u block writes\n", total);
+        for (uint32_t n = 0; n < total; n++)
+            check_growth_case(n, growth_inode, size, crc, NULL);
+    }
+
+    /*
+     * Seventh scenario: rename.  A file is renamed in place in the root,
+     * then a directory is created and moved into another directory.  The
+     * inode and its data must survive at exactly one name at every crash
+     * boundary; the directory's ".." must name the surviving parent.
+     */
+    {
+        uint32_t total = 0;
+        uint32_t inode = find_file_inode(base, "hello.txt");
+        uint64_t size;
+        uint32_t crc;
+
+        if (inode == 0 || read_file_meta(base, inode, &size, &crc) != 0)
+            die("rename test file not found in the image");
+
+        printf("j3crash: rename path, hello.txt -> renamed.txt inode %u\n",
+               inode);
+        check_rename_case(UINT32_MAX, sb.root_inode, "hello.txt",
+                          sb.root_inode, "renamed.txt", inode, 0,
+                          size, crc, &total);
+        printf("j3crash: rename path uses %u block writes\n", total);
+        for (uint32_t n = 0; n < total; n++)
+            check_rename_case(n, sb.root_inode, "hello.txt",
+                              sb.root_inode, "renamed.txt", inode, 0,
+                              size, crc, NULL);
+    }
+
+    {
+        struct jexfs3_write_io wio = {
+            image_read, image_write, NULL, crash_alloc, crash_free, base
+        };
+        uint32_t total = 0;
+        uint32_t made = 0;
+        uint32_t inode;
+        uint32_t dest;
+        uint64_t size;
+        uint32_t crc;
+
+        if (jexfs3_image_create_dir(&sb, &wio, sb.root_inode, "moveme",
+                                    &made) != 0)
+            die("cannot create the rename test directory");
+        inode = find_file_inode(base, "moveme");
+        dest = find_file_inode(base, "dir");
+        if (inode == 0 || inode != made || dest == 0 ||
+            read_dir_meta(base, inode, &size, &crc) != 0)
+            die("rename test directory is unreadable");
+
+        printf("j3crash: rename path, moveme inode %u -> dir inode %u\n",
+               inode, dest);
+        check_rename_case(UINT32_MAX, sb.root_inode, "moveme", dest,
+                          "moved", inode, 1, size, crc, &total);
+        printf("j3crash: directory rename uses %u block writes\n", total);
+        for (uint32_t n = 0; n < total; n++)
+            check_rename_case(n, sb.root_inode, "moveme", dest,
+                              "moved", inode, 1, size, crc, NULL);
     }
 
     printf("j3crash: %d case(s), %d failure(s)\n", cases, failures);

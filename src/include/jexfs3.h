@@ -15,10 +15,13 @@
  * directory data are covered by the inode's data_crc.  The on-disk byte
  * order is little-endian; both JexOS and the build host are x86.
  *
- * Extents: an inode holds up to four inline extents.  A file needing more
- * gets one leaf block (depth 1) holding up to 255 extents.  Deeper trees
- * are reserved for a later phase; the format keeps depth explicit so they
- * can be added without another version break.
+ * Extents: an inode holds up to four inline extents (depth 0).  A file
+ * needing more gets a one-level tree (depth 1): one extent block holding
+ * up to 255 data extents.  Above 255 runs the tree gains a root (depth 2)
+ * whose entries name leaf extent blocks.  An interior entry's physical
+ * field is a child extent block; logical and length describe the child's
+ * logical data coverage.  inode.blocks counts data blocks plus every
+ * extent block (root and leaves).
  */
 
 #ifndef JEXFS3_H
@@ -46,6 +49,16 @@
     (JEXFS3_FEATURE_INCOMPAT_EXTENTS | JEXFS3_FEATURE_INCOMPAT_CRC32C | \
      JEXFS3_FEATURE_INCOMPAT_JOURNAL)
 
+/* A directory hash index is an optional accelerator: readers that do not
+ * know it can still scan the dirent chain linearly. */
+#define JEXFS3_FEATURE_COMPAT_DIRHASH 0x00000001u
+
+/* Hash index block: 256 buckets of u32 entry index+1, then 191 entries.
+ * 16 + 256*4 + 191*16 = 4096 bytes exactly. */
+#define JEXFS3_DIRHASH_BUCKETS 256u
+#define JEXFS3_DIRHASH_ENTRIES 191u
+#define JEXFS3_DIRHASH_MAGIC   0x4844334Au  /* "J3DH" on disk */
+
 /* Inode mode: POSIX-style type nibble plus permission bits. */
 #define JEXFS3_TYPE_MASK          0xF000u
 #define JEXFS3_TYPE_FILE          0x8000u
@@ -67,6 +80,7 @@
 #define JEXFS3_SB_CHECKSUM_OFF    108u
 #define JEXFS3_INODE_CHECKSUM_OFF 120u
 #define JEXFS3_EXTENT_CHECKSUM_OFF 8u
+#define JEXFS3_DIRHASH_CHECKSUM_OFF 8u
 
 struct jexfs3_extent {
     uint32_t logical;      /* first file block described */
@@ -121,11 +135,14 @@ struct jexfs3_inode {
     uint32_t ctime;
     uint32_t mtime;
     uint16_t extent_count;       /* inline extents, or entries in root */
-    uint16_t extent_depth;       /* 0 = inline only, 1 = one leaf level */
-    uint32_t extent_root;        /* leaf block, 0 when inline */
+    uint16_t extent_depth;       /* 0 = inline, 1 = leaf, 2 = root+leaves */
+    uint32_t extent_root;        /* extent block, 0 when inline */
     struct jexfs3_extent inline_extents[JEXFS3_INLINE_EXTENTS];
     uint32_t checksum;
-    uint8_t  reserved[132];
+    uint32_t dir_hash_root;      /* hash index block, 0 when none */
+    uint16_t dir_hash_count;     /* number of indexed entries */
+    uint16_t dir_hash_flags;     /* reserved, 0 */
+    uint8_t  reserved[124];
 } __attribute__((packed));
 
 struct jexfs3_extent_block {
@@ -144,6 +161,45 @@ struct jexfs3_dirent {
     uint8_t  file_type;
     char     name[];
 } __attribute__((packed));
+
+/*
+ * Optional directory hash index.  Each bucket names an entry index + 1;
+ * colliding names chain through next.  An entry records the dirent's
+ * logical data block and byte offset so a lookup reads one directory
+ * block instead of scanning the whole chain.
+ */
+struct jexfs3_dirhash_entry {
+    uint32_t hash;
+    uint32_t logical;
+    uint16_t offset;
+    uint16_t next;
+    uint32_t inode;
+} __attribute__((packed));
+
+struct jexfs3_dirhash_block {
+    uint32_t magic;
+    uint16_t bucket_count;
+    uint16_t entry_count;
+    uint32_t checksum;
+    uint32_t reserved;
+    uint32_t buckets[JEXFS3_DIRHASH_BUCKETS];
+    struct jexfs3_dirhash_entry entries[JEXFS3_DIRHASH_ENTRIES];
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct jexfs3_dirhash_block) == JEXFS3_BLOCK_SIZE,
+               "directory hash index must fill one block");
+
+/* FNV-1a over the name bytes; builder, verifier and kernel must agree. */
+static inline uint32_t jexfs3_dirhash(const char *name, uint32_t len)
+{
+    uint32_t hash = 2166136261u;
+
+    for (uint32_t i = 0; i < len; i++) {
+        hash ^= (uint8_t)name[i];
+        hash *= 16777619u;
+    }
+    return hash;
+}
 
 /*
  * Journal -- one metadata transaction slot, not a circular ext4 log.

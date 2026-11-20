@@ -34,6 +34,7 @@ extern "C" {
 #define ERANGE        34   /* Result too large */
 #define ENAMETOOLONG  36   /* File name too long */
 #define ENOSYS        38   /* Function not implemented */
+#define ENOTEMPTY     39   /* Directory not empty */
 
 /* ── IS_ERR / PTR_ERR helpers ── */
 

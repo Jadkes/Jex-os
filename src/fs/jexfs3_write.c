@@ -18,6 +18,12 @@
  *   - The replacement is contiguous and uses inline extents only, split
  *     into 65535-block chunks.  A file large enough to need more than four
  *     inline extents is rejected rather than writing an extent leaf.
+ *   - An offset write is a recomposition: read the old bytes, splice the
+ *     new range, zero any gap, then run that image through the replacement
+ *     path.  It costs one read of the file and one full rewrite, and buys
+ *     the same "old file or complete new file" guarantee without a second
+ *     crash surface.  The in-place append fast path belongs to phase 3,
+ *     where the extent list can grow without rewriting the whole file.
  *   - Directories change in place inside one staged block.  A removed
  *     entry becomes a free dirent (inode 0) instead of moving bytes, so
  *     unlink is a single-block edit.
@@ -46,6 +52,8 @@ struct staged_block {
 struct dir_slot {
     uint32_t entry_block;   /* physical block holding the matching entry */
     uint32_t entry_off;     /* byte offset of the matching entry */
+    uint16_t entry_len;     /* rec_len of the matching entry */
+    uint8_t entry_type;     /* file_type of the matching entry */
     uint32_t found_inode;   /* 0 when the name is absent */
     uint32_t split_block;   /* physical block with room for a new entry */
     uint32_t split_off;
@@ -62,6 +70,7 @@ struct write_state {
     uint32_t staged_count;
     uint8_t *scratch;       /* bitmap scans and data staging */
     uint8_t *leaf;          /* extent leaf of the inode being worked on */
+    uint8_t *root;          /* depth-2 extent root, when present */
 };
 
 static uint64_t blocks_for_size(uint64_t size)
@@ -257,11 +266,42 @@ static int extent_range_ok(const struct jexfs3_superblock *sb,
 }
 
 /*
+ * load_extent_block - read and validate one extent block into buf.
+ *
+ * Shared by every level of the tree so a leaf and the root are checked
+ * with the same magic, depth, count and crc rules the kernel uses.
+ */
+static int load_extent_block(struct write_state *st, uint32_t block,
+                             uint16_t depth, uint8_t *buf)
+{
+    const struct jexfs3_superblock *sb = st->sb;
+    const struct jexfs3_extent_block *eb;
+    uint32_t crc;
+    int rc;
+
+    if (block < sb->first_data_block || block >= sb->backup_block)
+        return -EINVAL;
+    rc = read_block(st, block, buf);
+    if (rc != 0)
+        return rc;
+    eb = (const struct jexfs3_extent_block *)buf;
+    if (eb->magic != JEXFS3_EXTENT_MAGIC || eb->depth != depth ||
+        eb->count == 0 || eb->count > JEXFS3_EXTENT_ENTRIES)
+        return -EINVAL;
+    crc = jexfs3_crc_zeroed(buf, JEXFS3_BLOCK_SIZE,
+                            JEXFS3_EXTENT_CHECKSUM_OFF);
+    if (crc != eb->checksum)
+        return -EINVAL;
+    return 0;
+}
+
+/*
  * load_inode_extents - validate the old inode's extent list.
  *
- * The leaf extent block, when present, is left in st->leaf so the free
- * pass can walk it without a second read.  The caller must not touch
- * st->leaf until the old blocks have been released.
+ * For depth 1 the extent block is left in leaf; for depth 2 the root is
+ * left in st->root and leaf holds the last leaf visited.  The free pass
+ * reloads each leaf from the root, so a single leaf buffer is enough.
+ * The caller must not touch these buffers until old blocks are released.
  */
 static int load_inode_extents(struct write_state *st,
                               const struct jexfs3_inode *inode,
@@ -272,6 +312,7 @@ static int load_inode_extents(struct write_state *st,
     uint32_t expected;
     uint32_t logical = 0;
     uint32_t total = 0;
+    uint32_t metadata = inode->dir_hash_root != 0 ? 1u : 0u;
     uint32_t i;
     int rc;
 
@@ -280,28 +321,53 @@ static int load_inode_extents(struct write_state *st,
     if (expected64 > sb->total_blocks)
         return -EINVAL;
     expected = (uint32_t)expected64;
-    if (inode->extent_depth > 1)
+    if (inode->extent_depth > 2)
         return -EINVAL;
 
-    if (inode->extent_depth == 1) {
-        const struct jexfs3_extent_block *eb;
-        uint32_t crc;
+    if (inode->extent_depth == 2) {
+        const struct jexfs3_extent_block *root;
+        uint32_t leaves = 0;
 
-        if (inode->extent_root < sb->first_data_block ||
-            inode->extent_root >= sb->backup_block)
-            return -EINVAL;
-        rc = read_block(st, inode->extent_root, leaf);
+        rc = load_extent_block(st, inode->extent_root, 2, st->root);
+        if (rc != 0)
+            return rc;
+        root = (const struct jexfs3_extent_block *)st->root;
+        for (i = 0; i < root->count; i++) {
+            const struct jexfs3_extent *inner = &root->entries[i];
+            const struct jexfs3_extent_block *eb;
+            uint64_t leaf_end;
+            uint32_t j;
+
+            if (inner->length == 0 || inner->flags != 0 ||
+                inner->physical < sb->first_data_block ||
+                inner->physical >= sb->backup_block ||
+                inner->logical != logical)
+                return -EINVAL;
+            leaf_end = (uint64_t)inner->logical + inner->length;
+            rc = load_extent_block(st, inner->physical, 1, leaf);
+            if (rc != 0)
+                return rc;
+            eb = (const struct jexfs3_extent_block *)leaf;
+            for (j = 0; j < eb->count; j++) {
+                const struct jexfs3_extent *ext = &eb->entries[j];
+
+                if (extent_range_ok(sb, ext) != 0 || ext->logical != logical)
+                    return -EINVAL;
+                logical += ext->length;
+                total += ext->length;
+            }
+            if (logical != leaf_end)
+                return -EINVAL;
+            leaves++;
+        }
+        metadata = 1u + leaves;
+    } else if (inode->extent_depth == 1) {
+        const struct jexfs3_extent_block *eb;
+
+        rc = load_extent_block(st, inode->extent_root, 1, leaf);
         if (rc != 0)
             return rc;
         eb = (const struct jexfs3_extent_block *)leaf;
-        if (eb->magic != JEXFS3_EXTENT_MAGIC || eb->depth != 1 ||
-            eb->count == 0 || eb->count > JEXFS3_EXTENT_ENTRIES)
-            return -EINVAL;
-        crc = jexfs3_crc_zeroed(leaf, JEXFS3_BLOCK_SIZE,
-                                JEXFS3_EXTENT_CHECKSUM_OFF);
-        if (crc != eb->checksum)
-            return -EINVAL;
-
         for (i = 0; i < eb->count; i++) {
             const struct jexfs3_extent *ext = &eb->entries[i];
 
@@ -310,6 +376,7 @@ static int load_inode_extents(struct write_state *st,
             logical += ext->length;
             total += ext->length;
         }
+        metadata = 1;
     } else {
         if (inode->extent_count > JEXFS3_INLINE_EXTENTS)
             return -EINVAL;
@@ -325,8 +392,21 @@ static int load_inode_extents(struct write_state *st,
 
     if (total != expected)
         return -EINVAL;
-    if (inode->blocks != (uint64_t)total + (inode->extent_depth ? 1u : 0u))
+    if (inode->blocks != (uint64_t)total + metadata)
         return -EINVAL;
+    return 0;
+}
+
+/* check_data_extent_used - every data block of one extent is allocated. */
+static int check_data_extent_used(struct write_state *st,
+                                  const struct jexfs3_extent *ext)
+{
+    for (uint32_t b = 0; b < ext->length; b++) {
+        int used;
+
+        if (bitmap_read_bit(st, ext->physical + b, &used) != 0 || !used)
+            return -EINVAL;
+    }
     return 0;
 }
 
@@ -339,52 +419,76 @@ static int check_old_blocks_used(struct write_state *st,
                                  const struct jexfs3_inode *inode,
                                  const uint8_t *leaf)
 {
-    uint32_t i;
+    const struct jexfs3_extent_block *eb;
+    int used;
+    int rc;
 
-    if (inode->extent_depth == 1) {
-        const struct jexfs3_extent_block *eb =
-            (const struct jexfs3_extent_block *)leaf;
-
-        for (i = 0; i < eb->count; i++) {
-            const struct jexfs3_extent *ext = &eb->entries[i];
-            uint32_t b;
-
-            for (b = 0; b < ext->length; b++) {
-                int used;
-
-                if (bitmap_read_bit(st, ext->physical + b, &used) != 0 ||
-                    !used)
-                    return -EINVAL;
-            }
-        }
-        {
-            int used;
-
-            if (bitmap_read_bit(st, inode->extent_root, &used) != 0 ||
-                !used)
-                return -EINVAL;
+    if (inode->extent_depth == 0) {
+        for (uint32_t i = 0; i < inode->extent_count; i++) {
+            rc = check_data_extent_used(st, &inode->inline_extents[i]);
+            if (rc != 0)
+                return rc;
         }
         return 0;
     }
 
-    for (i = 0; i < inode->extent_count; i++) {
-        const struct jexfs3_extent *ext = &inode->inline_extents[i];
-        uint32_t b;
+    if (inode->extent_depth == 2) {
+        const struct jexfs3_extent_block *root =
+            (const struct jexfs3_extent_block *)st->root;
 
-        for (b = 0; b < ext->length; b++) {
-            int used;
+        for (uint32_t i = 0; i < root->count; i++) {
+            const struct jexfs3_extent *inner = &root->entries[i];
 
-            if (bitmap_read_bit(st, ext->physical + b, &used) != 0 || !used)
+            if (bitmap_read_bit(st, inner->physical, &used) != 0 || !used)
                 return -EINVAL;
+            rc = load_extent_block(st, inner->physical, 1, st->leaf);
+            if (rc != 0)
+                return rc;
+            eb = (const struct jexfs3_extent_block *)st->leaf;
+            for (uint32_t j = 0; j < eb->count; j++) {
+                rc = check_data_extent_used(st, &eb->entries[j]);
+                if (rc != 0)
+                    return rc;
+            }
         }
+        if (bitmap_read_bit(st, inode->extent_root, &used) != 0 || !used)
+            return -EINVAL;
+        return 0;
     }
+
+    eb = (const struct jexfs3_extent_block *)leaf;
+    for (uint32_t i = 0; i < eb->count; i++) {
+        rc = check_data_extent_used(st, &eb->entries[i]);
+        if (rc != 0)
+            return rc;
+    }
+    if (bitmap_read_bit(st, inode->extent_root, &used) != 0 || !used)
+        return -EINVAL;
     return 0;
+}
+
+/*
+ * bitmap_view - staged image of a bitmap block, or NULL.
+ *
+ * alloc_run must see bits that earlier staged changes have set: a caller
+ * may allocate twice in one transaction, and the second allocation would
+ * otherwise hand back the block the first one just claimed.
+ */
+static const uint8_t *bitmap_view(struct write_state *st, uint32_t block)
+{
+    uint32_t i;
+
+    for (i = 0; i < st->staged_count; i++)
+        if (st->staged[i].block == block)
+            return st->staged[i].image;
+    return NULL;
 }
 
 static int alloc_run(struct write_state *st, uint32_t count, uint32_t *start)
 {
     const struct jexfs3_superblock *sb = st->sb;
     uint32_t map_block = UINT32_MAX;
+    const uint8_t *map = NULL;
     uint32_t run = 0;
     uint32_t run_start = 0;
     uint32_t b;
@@ -401,13 +505,17 @@ static int alloc_run(struct write_state *st, uint32_t count, uint32_t *start)
         int used;
 
         if (mb != map_block) {
-            rc = read_block(st, mb, st->scratch);
-            if (rc != 0)
-                return rc;
+            map = bitmap_view(st, mb);
+            if (!map) {
+                rc = read_block(st, mb, st->scratch);
+                if (rc != 0)
+                    return rc;
+                map = st->scratch;
+            }
             map_block = mb;
         }
         bit = b % BITMAP_BITS;
-        used = (st->scratch[bit / 8u] >> (bit % 8u)) & 1u;
+        used = (map[bit / 8u] >> (bit % 8u)) & 1u;
         if (!used) {
             if (run == 0)
                 run_start = b;
@@ -423,41 +531,65 @@ static int alloc_run(struct write_state *st, uint32_t count, uint32_t *start)
     return -ENOSPC;
 }
 
+/* release_data_extent - clear the allocation bits of one data extent. */
+static int release_data_extent(struct write_state *st,
+                               const struct jexfs3_extent *ext)
+{
+    for (uint32_t b = 0; b < ext->length; b++) {
+        int rc = bitmap_stage_change(st, ext->physical + b, 0);
+
+        if (rc != 0)
+            return rc;
+    }
+    return 0;
+}
+
 static int release_old_blocks(struct write_state *st,
                               const struct jexfs3_inode *inode,
                               const uint8_t *leaf)
 {
-    uint32_t i;
+    const struct jexfs3_extent_block *eb;
     int rc;
 
-    if (inode->extent_depth == 1) {
-        const struct jexfs3_extent_block *eb =
-            (const struct jexfs3_extent_block *)leaf;
+    if (inode->extent_depth == 0) {
+        for (uint32_t i = 0; i < inode->extent_count; i++) {
+            rc = release_data_extent(st, &inode->inline_extents[i]);
+            if (rc != 0)
+                return rc;
+        }
+        return 0;
+    }
 
-        for (i = 0; i < eb->count; i++) {
-            const struct jexfs3_extent *ext = &eb->entries[i];
-            uint32_t b;
+    if (inode->extent_depth == 2) {
+        const struct jexfs3_extent_block *root =
+            (const struct jexfs3_extent_block *)st->root;
 
-            for (b = 0; b < ext->length; b++) {
-                rc = bitmap_stage_change(st, ext->physical + b, 0);
+        for (uint32_t i = 0; i < root->count; i++) {
+            const struct jexfs3_extent *inner = &root->entries[i];
+
+            rc = load_extent_block(st, inner->physical, 1, st->leaf);
+            if (rc != 0)
+                return rc;
+            eb = (const struct jexfs3_extent_block *)st->leaf;
+            for (uint32_t j = 0; j < eb->count; j++) {
+                rc = release_data_extent(st, &eb->entries[j]);
                 if (rc != 0)
                     return rc;
             }
+            rc = bitmap_stage_change(st, inner->physical, 0);
+            if (rc != 0)
+                return rc;
         }
         return bitmap_stage_change(st, inode->extent_root, 0);
     }
 
-    for (i = 0; i < inode->extent_count; i++) {
-        const struct jexfs3_extent *ext = &inode->inline_extents[i];
-        uint32_t b;
-
-        for (b = 0; b < ext->length; b++) {
-            rc = bitmap_stage_change(st, ext->physical + b, 0);
-            if (rc != 0)
-                return rc;
-        }
+    eb = (const struct jexfs3_extent_block *)leaf;
+    for (uint32_t i = 0; i < eb->count; i++) {
+        rc = release_data_extent(st, &eb->entries[i]);
+        if (rc != 0)
+            return rc;
     }
-    return 0;
+    return bitmap_stage_change(st, inode->extent_root, 0);
 }
 
 static int claim_new_blocks(struct write_state *st, uint32_t start,
@@ -620,14 +752,33 @@ static uint32_t inode_data_blocks(const struct jexfs3_inode *inode)
  * filled with load_inode_extents() first.  Keeping one leaf buffer means
  * directory operations must finish with one inode before loading another.
  */
+/*
+ * map_extent_block - find a data extent covering logical in one block.
+ *
+ * Used for both inline extents and each depth-1 leaf so every level shares
+ * the same bounds check.
+ */
+static int map_extent_block(const struct jexfs3_extent_block *eb,
+                            uint32_t logical, uint32_t *physical)
+{
+    for (uint32_t i = 0; i < eb->count; i++) {
+        const struct jexfs3_extent *ext = &eb->entries[i];
+
+        if (logical >= ext->logical &&
+            (uint64_t)logical < (uint64_t)ext->logical + ext->length) {
+            *physical = ext->physical + (logical - ext->logical);
+            return 0;
+        }
+    }
+    return -EINVAL;
+}
+
 static int inode_map(struct write_state *st,
                      const struct jexfs3_inode *inode, uint32_t logical,
                      uint32_t *physical)
 {
-    uint32_t i;
-
     if (inode->extent_depth == 0) {
-        for (i = 0; i < inode->extent_count; i++) {
+        for (uint32_t i = 0; i < inode->extent_count; i++) {
             const struct jexfs3_extent *ext = &inode->inline_extents[i];
 
             if (logical >= ext->logical &&
@@ -639,21 +790,33 @@ static int inode_map(struct write_state *st,
         return -EINVAL;
     }
 
-    {
-        const struct jexfs3_extent_block *eb =
-            (const struct jexfs3_extent_block *)st->leaf;
+    if (inode->extent_depth == 2) {
+        const struct jexfs3_extent_block *root =
+            (const struct jexfs3_extent_block *)st->root;
+        uint32_t leaf_block = 0;
+        int rc;
 
-        for (i = 0; i < eb->count; i++) {
-            const struct jexfs3_extent *ext = &eb->entries[i];
+        for (uint32_t i = 0; i < root->count; i++) {
+            const struct jexfs3_extent *inner = &root->entries[i];
 
-            if (logical >= ext->logical &&
-                (uint64_t)logical < (uint64_t)ext->logical + ext->length) {
-                *physical = ext->physical + (logical - ext->logical);
-                return 0;
+            if (logical >= inner->logical &&
+                (uint64_t)logical <
+                    (uint64_t)inner->logical + inner->length) {
+                leaf_block = inner->physical;
+                break;
             }
         }
+        if (leaf_block == 0)
+            return -EINVAL;
+        rc = load_extent_block(st, leaf_block, 1, st->leaf);
+        if (rc != 0)
+            return rc;
+        return map_extent_block((const struct jexfs3_extent_block *)st->leaf,
+                                logical, physical);
     }
-    return -EINVAL;
+
+    return map_extent_block((const struct jexfs3_extent_block *)st->leaf,
+                            logical, physical);
 }
 
 /*
@@ -718,6 +881,8 @@ static int dir_scan(struct write_state *st,
                     slot->found_inode = de->inode;
                     slot->entry_block = physical;
                     slot->entry_off = off;
+                    slot->entry_len = de->rec_len;
+                    slot->entry_type = de->file_type;
                 }
                 if (!slot->has_slot && de->rec_len - used >= need) {
                     slot->split_block = physical;
@@ -737,7 +902,7 @@ static int dir_scan(struct write_state *st,
 }
 
 static int dir_add_entry(struct write_state *st, const struct dir_slot *slot,
-                         uint32_t inode, const char *name)
+                         uint32_t inode, const char *name, uint8_t file_type)
 {
     uint32_t name_len = (uint32_t)strlen(name);
     struct jexfs3_dirent *de;
@@ -762,7 +927,7 @@ static int dir_add_entry(struct write_state *st, const struct dir_slot *slot,
     de->inode = inode;
     de->rec_len = slot->split_len;
     de->name_len = (uint8_t)name_len;
-    de->file_type = JEXFS3_DIRENT_FILE;
+    de->file_type = file_type;
     memcpy(de->name, name, name_len);
     return 0;
 }
@@ -787,6 +952,153 @@ static int dir_remove_entry(struct write_state *st, const struct dir_slot *slot)
 }
 
 /*
+ * dir_is_empty - true when a directory holds nothing but "." and "..".
+ *
+ * Tombstones do not count: a removed name leaves inode 0 behind, and a
+ * directory whose only remaining bytes are those holes is empty.  The
+ * caller must have loaded the directory's extents into st->leaf.
+ */
+static int dir_is_empty(struct write_state *st,
+                        const struct jexfs3_inode *dir)
+{
+    uint32_t blocks = inode_data_blocks(dir);
+
+    if ((dir->size & JEXFS3_BLOCK_MASK) != 0)
+        return -EINVAL;
+
+    for (uint32_t logical = 0; logical < blocks; logical++) {
+        uint32_t physical;
+        uint32_t off = 0;
+        int rc;
+
+        rc = inode_map(st, dir, logical, &physical);
+        if (rc != 0)
+            return rc;
+        rc = read_block(st, physical, st->scratch);
+        if (rc != 0)
+            return rc;
+
+        while (off + JEXFS3_DIRENT_MIN <= JEXFS3_BLOCK_SIZE) {
+            const struct jexfs3_dirent *de =
+                (const struct jexfs3_dirent *)(st->scratch + off);
+
+            if (de->rec_len < JEXFS3_DIRENT_MIN ||
+                off + de->rec_len > JEXFS3_BLOCK_SIZE)
+                return -EINVAL;
+            if (de->inode != 0) {
+                int is_dot;
+
+                if (de->name_len == 0)
+                    return -EINVAL;
+                is_dot = de->name_len == 1 && de->name[0] == '.';
+                if (!is_dot &&
+                    !(de->name_len == 2 && de->name[0] == '.' &&
+                      de->name[1] == '.'))
+                    return -ENOTEMPTY;
+            } else if (de->name_len != 0 || de->file_type != 0) {
+                return -EINVAL;
+            }
+            off += de->rec_len;
+        }
+        if (off != JEXFS3_BLOCK_SIZE)
+            return -EINVAL;
+    }
+    return 0;
+}
+
+/*
+ * dir_grow - append one data block holding a single new entry.
+ *
+ * A directory never moves existing entries, so growth appends a block and
+ * lets that block's first dirent cover it end to end.  The block is
+ * written and flushed before the inode that maps it is logged, so a crash
+ * before the commit leaves the old directory and an unreferenced free
+ * block behind.
+ *
+ * Only inline extents are handled.  A tail that is physically contiguous
+ * with the new block is extended in place; otherwise a new inline extent
+ * is added while the four slots last.  `mkjexfs3` always writes a
+ * directory as one inline extent, and extending a contiguous tail keeps
+ * it that way.  A fifth non-contiguous run needs the phase-3 extent tree
+ * and fails with -ENOSPC until then.
+ */
+static int dir_grow(struct write_state *st, struct jexfs3_inode *dir,
+                    const char *name, uint32_t child, uint8_t file_type,
+                    struct dir_slot *slot, uint8_t **image_out)
+{
+    struct jexfs3_extent *last;
+    struct jexfs3_dirent *de;
+    uint32_t name_len = (uint32_t)strlen(name);
+    uint8_t *image;
+    uint32_t block;
+    uint32_t logical;
+    int rc;
+
+    if (dir->extent_depth != 0 || dir->extent_count == 0 ||
+        dir->extent_count > JEXFS3_INLINE_EXTENTS)
+        return -ENOSPC;
+
+    logical = (uint32_t)blocks_for_size(dir->size);
+    last = &dir->inline_extents[dir->extent_count - 1];
+    if ((uint64_t)last->logical + last->length != logical)
+        return -EINVAL;
+
+    rc = alloc_run(st, 1, &block);
+    if (rc != 0)
+        return rc;
+
+    if (!((uint64_t)last->physical + last->length == block &&
+          last->length < MAX_EXTENT_BLOCKS) &&
+        dir->extent_count >= JEXFS3_INLINE_EXTENTS)
+        return -ENOSPC;
+
+    image = (uint8_t *)st->io->alloc(JEXFS3_BLOCK_SIZE);
+    if (!image)
+        return -ENOMEM;
+    memset(image, 0, JEXFS3_BLOCK_SIZE);
+    de = (struct jexfs3_dirent *)image;
+    de->inode = child;
+    de->rec_len = JEXFS3_BLOCK_SIZE;
+    de->name_len = (uint8_t)name_len;
+    de->file_type = file_type;
+    memcpy(de->name, name, name_len);
+
+    rc = write_data(st, image, JEXFS3_BLOCK_SIZE, block, 1);
+    if (rc != 0) {
+        st->io->free(image);
+        return rc;
+    }
+    rc = claim_new_blocks(st, block, 1);
+    if (rc != 0) {
+        st->io->free(image);
+        return rc;
+    }
+
+    if ((uint64_t)last->physical + last->length == block &&
+        last->length < MAX_EXTENT_BLOCKS) {
+        last->length += 1;
+    } else {
+        struct jexfs3_extent *next =
+            &dir->inline_extents[dir->extent_count];
+
+        next->logical = logical;
+        next->physical = block;
+        next->length = 1;
+        next->flags = 0;
+        dir->extent_count += 1;
+    }
+    dir->size += JEXFS3_BLOCK_SIZE;
+    dir->blocks += 1;
+
+    memset(slot, 0, sizeof(*slot));
+    slot->split_block = block;
+    slot->split_len = JEXFS3_BLOCK_SIZE;
+    slot->has_slot = 1;
+    *image_out = image;
+    return 0;
+}
+
+/*
  * dir_crc - crc over the directory's full data, with one staged block.
  *
  * The edited block is not on disk yet, so it is substituted while the
@@ -807,13 +1119,22 @@ static int dir_crc(struct write_state *st, const struct jexfs3_inode *dir,
         rc = inode_map(st, dir, logical, &physical);
         if (rc != 0)
             return rc;
+        /* A rename can touch two blocks of one directory in a single
+         * transaction.  Staged images hold the earlier edits; the explicit
+         * override covers a newly appended block, which is written straight
+         * to the device rather than staged. */
         if (physical == edited_block) {
             crc = jexfs3_crc32c(crc, edited, JEXFS3_BLOCK_SIZE);
         } else {
-            rc = read_block(st, physical, st->scratch);
-            if (rc != 0)
-                return rc;
-            crc = jexfs3_crc32c(crc, st->scratch, JEXFS3_BLOCK_SIZE);
+            const uint8_t *view = bitmap_view(st, physical);
+
+            if (!view) {
+                rc = read_block(st, physical, st->scratch);
+                if (rc != 0)
+                    return rc;
+                view = st->scratch;
+            }
+            crc = jexfs3_crc32c(crc, view, JEXFS3_BLOCK_SIZE);
         }
     }
     *crc_out = crc;
@@ -838,8 +1159,74 @@ static int update_dir_record(struct write_state *st, uint32_t dir_inode,
     if (jexfs3_crc_zeroed(record, JEXFS3_INODE_SIZE,
                           JEXFS3_INODE_CHECKSUM_OFF) != record->checksum)
         return -EINVAL;
+    /* The caller's copy is the authority for a grown directory; for an
+     * entry-only change these fields are unchanged and this is a no-op. */
+    record->size = dir->size;
+    record->blocks = dir->blocks;
+    record->extent_depth = dir->extent_depth;
+    record->extent_root = dir->extent_root;
+    record->extent_count = dir->extent_count;
+    memcpy(record->inline_extents, dir->inline_extents,
+           sizeof(record->inline_extents));
+
+    /* A hash index describes a fixed dirent layout.  Any entry change
+     * invalidates it, so drop the index and release its block rather than
+     * trying to maintain it incrementally.  Lookups fall back to the
+     * linear dirent chain, which is always correct. */
+    if (record->dir_hash_root != 0) {
+        if (record->dir_hash_root < st->sb->first_data_block ||
+            record->dir_hash_root >= st->sb->backup_block)
+            return -EINVAL;
+        rc = bitmap_stage_change(st, record->dir_hash_root, 0);
+        if (rc != 0)
+            return rc;
+        if (record->blocks > 0)
+            record->blocks -= 1;
+        record->dir_hash_root = 0;
+        record->dir_hash_count = 0;
+    }
+
     record->data_crc = crc;
     record->generation += 1u;
+    record->checksum = jexfs3_crc_zeroed(record, JEXFS3_INODE_SIZE,
+                                         JEXFS3_INODE_CHECKSUM_OFF);
+    return 0;
+}
+
+/*
+ * adjust_dir_links - add delta to a staged directory's link count.
+ *
+ * A directory's links are 2 (itself and the "." entry) plus one per
+ * subdirectory, so creating a child directory adds one and removing one
+ * subtracts one.  The checksum is refreshed here; update_dir_record may
+ * still stage the same record and only touch crc and generation.
+ */
+static int adjust_dir_links(struct write_state *st, uint32_t dir_inode,
+                            int delta)
+{
+    struct jexfs3_inode *record;
+    uint32_t links;
+    int rc;
+
+    rc = stage_inode_record(st, dir_inode, &record);
+    if (rc != 0)
+        return rc;
+    if (jexfs3_crc_zeroed(record, JEXFS3_INODE_SIZE,
+                          JEXFS3_INODE_CHECKSUM_OFF) != record->checksum)
+        return -EINVAL;
+
+    links = record->links;
+    if (delta > 0) {
+        if (links + (uint32_t)delta > 0xFFFFu)
+            return -EINVAL;
+        links += (uint32_t)delta;
+    } else {
+        if (links < (uint32_t)(-delta))
+            return -EINVAL;
+        links -= (uint32_t)(-delta);
+    }
+
+    record->links = (uint16_t)links;
     record->checksum = jexfs3_crc_zeroed(record, JEXFS3_INODE_SIZE,
                                          JEXFS3_INODE_CHECKSUM_OFF);
     return 0;
@@ -967,6 +1354,83 @@ static void release_state(struct write_state *st)
         st->io->free(st->scratch);
     if (st->leaf)
         st->io->free(st->leaf);
+    if (st->root)
+        st->io->free(st->root);
+}
+
+/* read_dirent - copy one dirent out of a device or staged data block. */
+static int read_dirent(struct write_state *st, const struct dir_slot *slot,
+                       struct jexfs3_dirent *out)
+{
+    const uint8_t *view = bitmap_view(st, slot->entry_block);
+    uint8_t *image;
+    int rc;
+
+    if (view) {
+        memcpy(out, view + slot->entry_off, sizeof(*out));
+        return 0;
+    }
+    image = (uint8_t *)st->io->alloc(JEXFS3_BLOCK_SIZE);
+    if (!image)
+        return -ENOMEM;
+    rc = read_block(st, slot->entry_block, image);
+    if (rc == 0)
+        memcpy(out, image + slot->entry_off, sizeof(*out));
+    st->io->free(image);
+    return rc;
+}
+
+/* dir_parent_of - follow a directory's ".." entry one level up. */
+static int dir_parent_of(struct write_state *st, uint32_t dir_inode,
+                         uint32_t *parent_out)
+{
+    struct jexfs3_inode dir;
+    struct dir_slot slot;
+    struct jexfs3_dirent de;
+    uint32_t need = (JEXFS3_DIRENT_MIN + 2u + 3u) & ~3u;
+    int rc;
+
+    rc = load_dir_inode(st, dir_inode, &dir);
+    if (rc != 0)
+        return rc;
+    rc = load_inode_extents(st, &dir, st->leaf);
+    if (rc != 0)
+        return rc;
+    rc = dir_scan(st, &dir, "..", need, &slot);
+    if (rc != 0)
+        return rc;
+    if (slot.found_inode == 0)
+        return -EINVAL;
+    rc = read_dirent(st, &slot, &de);
+    if (rc != 0)
+        return rc;
+    *parent_out = de.inode;
+    return 0;
+}
+
+/* rename_would_cycle - reject moving a directory below itself. */
+static int rename_would_cycle(struct write_state *st, uint32_t child,
+                              uint32_t new_parent)
+{
+    uint32_t current = new_parent;
+    int rc;
+
+    for (unsigned i = 0; i < 64; i++) {
+        if (current == child)
+            return 1;
+        if (current == st->sb->root_inode)
+            return 0;
+        rc = dir_parent_of(st, current, &current);
+        if (rc != 0)
+            return 1;
+    }
+    return 1;
+}
+
+/* dirent_len - aligned dirent size needed for a name. */
+static uint32_t dirent_len(const char *name)
+{
+    return (JEXFS3_DIRENT_MIN + (uint32_t)strlen(name) + 3u) & ~3u;
 }
 
 int jexfs3_image_replace_file(const struct jexfs3_superblock *sb,
@@ -1006,7 +1470,8 @@ int jexfs3_image_replace_file(const struct jexfs3_superblock *sb,
 
     st.scratch = (uint8_t *)io->alloc(JEXFS3_BLOCK_SIZE);
     st.leaf = (uint8_t *)io->alloc(JEXFS3_BLOCK_SIZE);
-    if (!st.scratch || !st.leaf) {
+    st.root = (uint8_t *)io->alloc(JEXFS3_BLOCK_SIZE);
+    if (!st.scratch || !st.leaf || !st.root) {
         rc = -ENOMEM;
         goto out;
     }
@@ -1066,6 +1531,113 @@ out:
     return rc;
 }
 
+/*
+ * read_file_data - copy a file's bytes through its extent list.
+ *
+ * st->leaf must already hold the inode's extent leaf (when it has one);
+ * load_inode_extents() fills it and inode_map() reads it.
+ */
+static int read_file_data(struct write_state *st,
+                          const struct jexfs3_inode *inode,
+                          uint8_t *buf, uint64_t size)
+{
+    uint32_t blocks = (uint32_t)blocks_for_size(size);
+    uint32_t i;
+
+    for (i = 0; i < blocks; i++) {
+        uint64_t offset = (uint64_t)i * JEXFS3_BLOCK_SIZE;
+        uint64_t left = size - offset;
+        uint32_t chunk = left > JEXFS3_BLOCK_SIZE
+                         ? JEXFS3_BLOCK_SIZE : (uint32_t)left;
+        uint32_t physical;
+        int rc;
+
+        rc = inode_map(st, inode, i, &physical);
+        if (rc != 0)
+            return rc;
+        rc = read_block(st, physical, st->scratch);
+        if (rc != 0)
+            return rc;
+        memcpy(buf + offset, st->scratch, chunk);
+    }
+    return 0;
+}
+
+int jexfs3_image_write_file(const struct jexfs3_superblock *sb,
+                            const struct jexfs3_write_io *io,
+                            uint32_t inode_index,
+                            const void *data, uint64_t size, uint64_t offset)
+{
+    struct write_state st;
+    struct jexfs3_inode old;
+    uint8_t *image = NULL;
+    uint64_t new_size;
+    int rc;
+
+    if (!sb || !io || !io->read_block || !io->write_block ||
+        !io->alloc || !io->free)
+        return -EINVAL;
+    if (!data && size != 0)
+        return -EINVAL;
+    if (sb->journal_blocks < JEXFS3_JOURNAL_MIN_BLOCKS)
+        return -ENOSYS;
+    if (inode_index >= sb->inode_count)
+        return -EINVAL;
+    if (offset > UINT64_MAX - size)
+        return -EFBIG;
+    if (offset + size > (uint64_t)sb->total_blocks * JEXFS3_BLOCK_SIZE)
+        return -EFBIG;
+
+    memset(&st, 0, sizeof(st));
+    st.sb = sb;
+    st.io = io;
+    st.scratch = (uint8_t *)io->alloc(JEXFS3_BLOCK_SIZE);
+    st.leaf = (uint8_t *)io->alloc(JEXFS3_BLOCK_SIZE);
+    st.root = (uint8_t *)io->alloc(JEXFS3_BLOCK_SIZE);
+    if (!st.scratch || !st.leaf || !st.root) {
+        rc = -ENOMEM;
+        goto out;
+    }
+
+    rc = load_file_inode(&st, inode_index, &old);
+    if (rc != 0)
+        goto out;
+    if (size == 0) {
+        rc = 0;
+        goto out;
+    }
+
+    rc = load_inode_extents(&st, &old, st.leaf);
+    if (rc != 0)
+        goto out;
+
+    /* A write never shrinks a file: bytes past the new range stay.  An
+     * offset beyond EOF is a hole, which the format cannot represent, so
+     * the gap is materialised as zeroes. */
+    new_size = offset + size;
+    if (new_size < old.size)
+        new_size = old.size;
+
+    image = (uint8_t *)io->alloc((size_t)new_size);
+    if (!image) {
+        rc = -ENOMEM;
+        goto out;
+    }
+    memset(image, 0, (size_t)new_size);
+    rc = read_file_data(&st, &old, image, old.size);
+    if (rc != 0)
+        goto out;
+    memcpy(image + offset, data, (size_t)size);
+
+    rc = jexfs3_image_replace_file(sb, io, inode_index, image, new_size);
+
+out:
+    release_state(&st);
+    if (image)
+        io->free(image);
+    return rc;
+}
+
 /* Allocate the shared scratch buffers and zero the write state. */
 static int init_write_state(struct write_state *st,
                             const struct jexfs3_superblock *sb,
@@ -1076,9 +1648,69 @@ static int init_write_state(struct write_state *st,
     st->io = io;
     st->scratch = (uint8_t *)io->alloc(JEXFS3_BLOCK_SIZE);
     st->leaf = (uint8_t *)io->alloc(JEXFS3_BLOCK_SIZE);
-    if (!st->scratch || !st->leaf)
+    st->root = (uint8_t *)io->alloc(JEXFS3_BLOCK_SIZE);
+    if (!st->scratch || !st->leaf || !st->root)
         return -ENOMEM;
     return 0;
+}
+
+int jexfs3_image_truncate_file(const struct jexfs3_superblock *sb,
+                               const struct jexfs3_write_io *io,
+                               uint32_t inode_index, uint64_t size)
+{
+    struct write_state st;
+    struct jexfs3_inode old;
+    uint8_t *image = NULL;
+    uint64_t keep;
+    int rc;
+
+    if (!sb || !io || !io->read_block || !io->write_block ||
+        !io->alloc || !io->free)
+        return -EINVAL;
+    if (sb->journal_blocks < JEXFS3_JOURNAL_MIN_BLOCKS)
+        return -ENOSYS;
+    if (inode_index >= sb->inode_count)
+        return -EINVAL;
+    if (size > (uint64_t)sb->total_blocks * JEXFS3_BLOCK_SIZE)
+        return -EFBIG;
+
+    rc = init_write_state(&st, sb, io);
+    if (rc != 0)
+        return rc;
+
+    rc = load_file_inode(&st, inode_index, &old);
+    if (rc != 0)
+        goto out;
+
+    if (size == 0) {
+        rc = jexfs3_image_replace_file(sb, io, inode_index, NULL, 0);
+        goto out;
+    }
+
+    image = (uint8_t *)io->alloc((size_t)size);
+    if (!image) {
+        rc = -ENOMEM;
+        goto out;
+    }
+    memset(image, 0, (size_t)size);
+
+    keep = old.size < size ? old.size : size;
+    if (keep) {
+        rc = load_inode_extents(&st, &old, st.leaf);
+        if (rc != 0)
+            goto out;
+        rc = read_file_data(&st, &old, image, keep);
+        if (rc != 0)
+            goto out;
+    }
+
+    rc = jexfs3_image_replace_file(sb, io, inode_index, image, size);
+
+out:
+    release_state(&st);
+    if (image)
+        io->free(image);
+    return rc;
 }
 
 int jexfs3_image_create_file(const struct jexfs3_superblock *sb,
@@ -1090,9 +1722,10 @@ int jexfs3_image_create_file(const struct jexfs3_superblock *sb,
     struct jexfs3_inode dir;
     struct jexfs3_inode *record;
     struct dir_slot slot;
-    uint8_t *dir_image;
+    uint8_t *dir_image = NULL;
     uint32_t need;
     uint32_t new_inode;
+    int grown = 0;
     int rc;
 
     if (!sb || !io || !io->read_block || !io->write_block ||
@@ -1128,13 +1761,16 @@ int jexfs3_image_create_file(const struct jexfs3_superblock *sb,
         rc = -EEXIST;
         goto out;
     }
-    if (!slot.has_slot) {
-        rc = -ENOSPC;
-        goto out;
-    }
     rc = inode_bitmap_first_free(&st, &new_inode);
     if (rc != 0)
         goto out;
+    if (!slot.has_slot) {
+        rc = dir_grow(&st, &dir, name, new_inode, JEXFS3_DIRENT_FILE,
+                      &slot, &dir_image);
+        if (rc != 0)
+            goto out;
+        grown = 1;
+    }
     rc = inode_bitmap_stage(&st, new_inode, 1);
     if (rc != 0)
         goto out;
@@ -1151,12 +1787,14 @@ int jexfs3_image_create_file(const struct jexfs3_superblock *sb,
     record->checksum = jexfs3_crc_zeroed(record, JEXFS3_INODE_SIZE,
                                          JEXFS3_INODE_CHECKSUM_OFF);
 
-    rc = dir_add_entry(&st, &slot, new_inode, name);
-    if (rc != 0)
-        goto out;
-    rc = stage_block(&st, slot.split_block, &dir_image);
-    if (rc != 0)
-        goto out;
+    if (!grown) {
+        rc = dir_add_entry(&st, &slot, new_inode, name, JEXFS3_DIRENT_FILE);
+        if (rc != 0)
+            goto out;
+        rc = stage_block(&st, slot.split_block, &dir_image);
+        if (rc != 0)
+            goto out;
+    }
     rc = update_dir_record(&st, parent_inode, &dir, slot.split_block,
                            dir_image);
     if (rc != 0)
@@ -1172,6 +1810,8 @@ int jexfs3_image_create_file(const struct jexfs3_superblock *sb,
 
 out:
     release_state(&st);
+    if (grown)
+        io->free(dir_image);
     return rc;
 }
 
@@ -1264,3 +1904,491 @@ out:
     release_state(&st);
     return rc;
 }
+
+int jexfs3_image_create_dir(const struct jexfs3_superblock *sb,
+                            const struct jexfs3_write_io *io,
+                            uint32_t parent_inode, const char *name,
+                            uint32_t *inode_out)
+{
+    struct write_state st;
+    struct jexfs3_inode dir;
+    struct jexfs3_inode *record;
+    struct dir_slot slot;
+    struct jexfs3_dirent *dot;
+    struct jexfs3_dirent *dotdot;
+    uint8_t *dir_block = NULL;
+    uint8_t *dir_image = NULL;
+    uint32_t need;
+    uint32_t new_inode;
+    uint32_t data_block;
+    uint32_t data_crc;
+    uint32_t dot_len;
+    int grown = 0;
+    int rc;
+
+    if (!sb || !io || !io->read_block || !io->write_block ||
+        !io->alloc || !io->free)
+        return -EINVAL;
+    rc = check_name(name);
+    if (rc != 0)
+        return rc;
+    if (sb->journal_blocks < JEXFS3_JOURNAL_MIN_BLOCKS)
+        return -ENOSYS;
+    if (parent_inode >= sb->inode_count)
+        return -EINVAL;
+    if (sb->inode_bitmap_blocks == 0 || sb->inode_table_blocks == 0 ||
+        sb->block_bitmap_blocks == 0)
+        return -EINVAL;
+
+    rc = init_write_state(&st, sb, io);
+    if (rc != 0)
+        goto out;
+
+    rc = load_dir_inode(&st, parent_inode, &dir);
+    if (rc != 0)
+        goto out;
+    rc = load_inode_extents(&st, &dir, st.leaf);
+    if (rc != 0)
+        goto out;
+
+    need = (JEXFS3_DIRENT_MIN + (uint32_t)strlen(name) + 3u) & ~3u;
+    rc = dir_scan(&st, &dir, name, need, &slot);
+    if (rc != 0)
+        goto out;
+    if (slot.found_inode != 0) {
+        rc = -EEXIST;
+        goto out;
+    }
+
+    rc = inode_bitmap_first_free(&st, &new_inode);
+    if (rc != 0)
+        goto out;
+    if (!slot.has_slot) {
+        rc = dir_grow(&st, &dir, name, new_inode, JEXFS3_DIRENT_DIR,
+                      &slot, &dir_image);
+        if (rc != 0)
+            goto out;
+        grown = 1;
+    }
+    rc = alloc_run(&st, 1, &data_block);
+    if (rc != 0)
+        goto out;
+
+    /* The new directory starts with "." and ".."; the ".." entry is
+     * stretched to the block end, exactly as mkjexfs3 lays it out. */
+    dir_block = (uint8_t *)io->alloc(JEXFS3_BLOCK_SIZE);
+    if (!dir_block) {
+        rc = -ENOMEM;
+        goto out;
+    }
+    memset(dir_block, 0, JEXFS3_BLOCK_SIZE);
+    dot_len = (JEXFS3_DIRENT_MIN + 1u + 3u) & ~3u;
+    dot = (struct jexfs3_dirent *)dir_block;
+    dot->inode = new_inode;
+    dot->rec_len = (uint16_t)dot_len;
+    dot->name_len = 1;
+    dot->file_type = JEXFS3_DIRENT_DIR;
+    dot->name[0] = '.';
+    dotdot = (struct jexfs3_dirent *)(dir_block + dot_len);
+    dotdot->inode = parent_inode;
+    dotdot->rec_len = (uint16_t)(JEXFS3_BLOCK_SIZE - dot_len);
+    dotdot->name_len = 2;
+    dotdot->file_type = JEXFS3_DIRENT_DIR;
+    dotdot->name[0] = '.';
+    dotdot->name[1] = '.';
+    data_crc = jexfs3_crc32c(0, dir_block, JEXFS3_BLOCK_SIZE);
+
+    /* Ordered data: the block is durable before any inode names it. */
+    rc = write_data(&st, dir_block, JEXFS3_BLOCK_SIZE, data_block, 1);
+    if (rc != 0)
+        goto out;
+
+    rc = inode_bitmap_stage(&st, new_inode, 1);
+    if (rc != 0)
+        goto out;
+    rc = claim_new_blocks(&st, data_block, 1);
+    if (rc != 0)
+        goto out;
+
+    rc = stage_inode_record(&st, new_inode, &record);
+    if (rc != 0)
+        goto out;
+    memset(record, 0, JEXFS3_INODE_SIZE);
+    record->mode = (uint16_t)(JEXFS3_TYPE_DIR | JEXFS3_IRUSR |
+                              JEXFS3_IWUSR | JEXFS3_IXUSR |
+                              JEXFS3_IRGRP | JEXFS3_IXGRP |
+                              JEXFS3_IROTH | JEXFS3_IXOTH);
+    record->links = 2;
+    record->generation = 1;
+    record->size = JEXFS3_BLOCK_SIZE;
+    record->blocks = 1;
+    record->data_crc = data_crc;
+    record->extent_count = 1;
+    record->inline_extents[0].logical = 0;
+    record->inline_extents[0].physical = data_block;
+    record->inline_extents[0].length = 1;
+    record->checksum = jexfs3_crc_zeroed(record, JEXFS3_INODE_SIZE,
+                                         JEXFS3_INODE_CHECKSUM_OFF);
+
+    if (!grown) {
+        rc = dir_add_entry(&st, &slot, new_inode, name, JEXFS3_DIRENT_DIR);
+        if (rc != 0)
+            goto out;
+        rc = stage_block(&st, slot.split_block, &dir_image);
+        if (rc != 0)
+            goto out;
+    }
+    rc = adjust_dir_links(&st, parent_inode, 1);
+    if (rc != 0)
+        goto out;
+    rc = update_dir_record(&st, parent_inode, &dir, slot.split_block,
+                           dir_image);
+    if (rc != 0)
+        goto out;
+
+    if (st.staged_count > sb->journal_blocks - 3u) {
+        rc = -ENOSPC;
+        goto out;
+    }
+    rc = commit_metadata(&st);
+    if (rc == 0 && inode_out)
+        *inode_out = new_inode;
+
+out:
+    release_state(&st);
+    if (dir_block)
+        io->free(dir_block);
+    if (grown)
+        io->free(dir_image);
+    return rc;
+}
+
+int jexfs3_image_unlink_dir(const struct jexfs3_superblock *sb,
+                            const struct jexfs3_write_io *io,
+                            uint32_t parent_inode, const char *name)
+{
+    struct write_state st;
+    struct jexfs3_inode dir;
+    struct jexfs3_inode victim;
+    struct dir_slot slot;
+    uint8_t *dir_image;
+    uint32_t need;
+    int rc;
+
+    if (!sb || !io || !io->read_block || !io->write_block ||
+        !io->alloc || !io->free)
+        return -EINVAL;
+    rc = check_name(name);
+    if (rc != 0)
+        return rc;
+    if (sb->journal_blocks < JEXFS3_JOURNAL_MIN_BLOCKS)
+        return -ENOSYS;
+    if (parent_inode >= sb->inode_count)
+        return -EINVAL;
+    if (sb->inode_bitmap_blocks == 0 || sb->inode_table_blocks == 0 ||
+        sb->block_bitmap_blocks == 0)
+        return -EINVAL;
+
+    rc = init_write_state(&st, sb, io);
+    if (rc != 0)
+        goto out;
+
+    rc = load_dir_inode(&st, parent_inode, &dir);
+    if (rc != 0)
+        goto out;
+    rc = load_inode_extents(&st, &dir, st.leaf);
+    if (rc != 0)
+        goto out;
+
+    need = (JEXFS3_DIRENT_MIN + (uint32_t)strlen(name) + 3u) & ~3u;
+    rc = dir_scan(&st, &dir, name, need, &slot);
+    if (rc != 0)
+        goto out;
+    if (slot.found_inode == 0) {
+        rc = -ENOENT;
+        goto out;
+    }
+
+    rc = load_dir_inode(&st, slot.found_inode, &victim);
+    if (rc != 0)
+        goto out;
+    if (victim.links < 2) {
+        rc = -EINVAL;
+        goto out;
+    }
+    if (victim.links != 2) {
+        rc = -ENOTEMPTY;
+        goto out;
+    }
+    rc = load_inode_extents(&st, &victim, st.leaf);
+    if (rc != 0)
+        goto out;
+    rc = dir_is_empty(&st, &victim);
+    if (rc != 0)
+        goto out;
+
+    /* The emptiness check used the victim's mapping, so restore the
+     * parent's before any parent block or record is touched. */
+    rc = load_inode_extents(&st, &dir, st.leaf);
+    if (rc != 0)
+        goto out;
+
+    rc = dir_remove_entry(&st, &slot);
+    if (rc != 0)
+        goto out;
+    rc = stage_block(&st, slot.entry_block, &dir_image);
+    if (rc != 0)
+        goto out;
+    rc = adjust_dir_links(&st, parent_inode, -1);
+    if (rc != 0)
+        goto out;
+    rc = update_dir_record(&st, parent_inode, &dir, slot.entry_block,
+                           dir_image);
+    if (rc != 0)
+        goto out;
+
+    /* Reload the victim's mapping: releasing its blocks walks the leaf. */
+    rc = load_inode_extents(&st, &victim, st.leaf);
+    if (rc != 0)
+        goto out;
+    rc = check_old_blocks_used(&st, &victim, st.leaf);
+    if (rc != 0)
+        goto out;
+    rc = release_old_blocks(&st, &victim, st.leaf);
+    if (rc != 0)
+        goto out;
+    rc = inode_bitmap_stage(&st, slot.found_inode, 0);
+    if (rc != 0)
+        goto out;
+
+    if (st.staged_count > sb->journal_blocks - 3u) {
+        rc = -ENOSPC;
+        goto out;
+    }
+    rc = commit_metadata(&st);
+
+out:
+    release_state(&st);
+    return rc;
+}
+
+/*
+ * jexfs3_image_rename - move an entry between directories or rename it.
+ *
+ * The inode is unchanged, so no data blocks move: one transaction holds
+ * the two dirent edits, the parent link counts and, for a directory, its
+ * ".." entry.  An existing target name is refused with -EEXIST rather
+ * than silently replacing it.  A rename that fits the current dirent in
+ * the same directory is rewritten in place, so it cannot exhaust the
+ * directory or consume a block.
+ */
+int jexfs3_image_rename(const struct jexfs3_superblock *sb,
+                        const struct jexfs3_write_io *io,
+                        uint32_t old_parent, const char *old_name,
+                        uint32_t new_parent, const char *new_name)
+{
+    struct write_state st;
+    struct jexfs3_inode old_dir;
+    struct jexfs3_inode new_dir;
+    struct jexfs3_inode child;
+    struct jexfs3_inode child_dir;
+    struct dir_slot old_slot;
+    struct dir_slot new_slot;
+    struct jexfs3_dirent *de;
+    uint8_t *new_image = NULL;
+    uint8_t *old_image = NULL;
+    uint8_t *grown_image = NULL;
+    uint32_t child_inode;
+    uint8_t type;
+    int is_dir;
+    int same_dir;
+    int grew = 0;
+    int rc;
+
+    if (!sb || !io || !io->read_block || !io->write_block ||
+        !io->alloc || !io->free)
+        return -EINVAL;
+    rc = check_name(old_name);
+    if (rc != 0)
+        return rc;
+    rc = check_name(new_name);
+    if (rc != 0)
+        return rc;
+    if (sb->journal_blocks < JEXFS3_JOURNAL_MIN_BLOCKS)
+        return -ENOSYS;
+    if (old_parent >= sb->inode_count || new_parent >= sb->inode_count)
+        return -EINVAL;
+    if (sb->inode_bitmap_blocks == 0 || sb->inode_table_blocks == 0 ||
+        sb->block_bitmap_blocks == 0)
+        return -EINVAL;
+
+    same_dir = old_parent == new_parent;
+    if (same_dir && strcmp(old_name, new_name) == 0)
+        return 0;
+
+    rc = init_write_state(&st, sb, io);
+    if (rc != 0)
+        return rc;
+
+    rc = load_dir_inode(&st, old_parent, &old_dir);
+    if (rc != 0)
+        goto out;
+    rc = load_inode_extents(&st, &old_dir, st.leaf);
+    if (rc != 0)
+        goto out;
+    rc = dir_scan(&st, &old_dir, old_name, dirent_len(old_name), &old_slot);
+    if (rc != 0)
+        goto out;
+    if (old_slot.found_inode == 0) {
+        rc = -ENOENT;
+        goto out;
+    }
+    child_inode = old_slot.found_inode;
+
+    rc = load_dir_inode(&st, child_inode, &child);
+    if (rc == 0) {
+        is_dir = 1;
+        type = JEXFS3_DIRENT_DIR;
+    } else if (rc == -ENOTDIR) {
+        rc = load_file_inode(&st, child_inode, &child);
+        if (rc != 0)
+            goto out;
+        is_dir = 0;
+        type = JEXFS3_DIRENT_FILE;
+    } else {
+        goto out;
+    }
+
+    if (is_dir && rename_would_cycle(&st, child_inode, new_parent)) {
+        rc = -EINVAL;
+        goto out;
+    }
+
+    if (same_dir) {
+        rc = dir_scan(&st, &old_dir, new_name, dirent_len(new_name),
+                      &new_slot);
+        if (rc != 0)
+            goto out;
+        if (new_slot.found_inode != 0) {
+            rc = -EEXIST;
+            goto out;
+        }
+        if (new_slot.has_slot && dirent_len(new_name) <= old_slot.entry_len) {
+            rc = stage_block(&st, old_slot.entry_block, &new_image);
+            if (rc != 0)
+                goto out;
+            de = (struct jexfs3_dirent *)(new_image + old_slot.entry_off);
+            memset(de->name, 0, de->rec_len - JEXFS3_DIRENT_MIN);
+            de->name_len = (uint8_t)strlen(new_name);
+            memcpy(de->name, new_name, de->name_len);
+            rc = update_dir_record(&st, old_parent, &old_dir,
+                                   old_slot.entry_block, new_image);
+            if (rc != 0)
+                goto out;
+            goto commit;
+        }
+    } else {
+        rc = load_dir_inode(&st, new_parent, &new_dir);
+        if (rc != 0)
+            goto out;
+        rc = load_inode_extents(&st, &new_dir, st.leaf);
+        if (rc != 0)
+            goto out;
+        rc = dir_scan(&st, &new_dir, new_name, dirent_len(new_name),
+                      &new_slot);
+        if (rc != 0)
+            goto out;
+        if (new_slot.found_inode != 0) {
+            rc = -EEXIST;
+            goto out;
+        }
+    }
+
+    /* Add the new name first; the old entry stays until the transaction
+     * commits, so a failed grow leaves the source untouched. */
+    if (!new_slot.has_slot) {
+        struct jexfs3_inode *target = same_dir ? &old_dir : &new_dir;
+
+        rc = dir_grow(&st, target, new_name, child_inode, type, &new_slot,
+                      &grown_image);
+        if (rc != 0)
+            goto out;
+        grew = 1;
+    } else {
+        rc = dir_add_entry(&st, &new_slot, child_inode, new_name, type);
+        if (rc != 0)
+            goto out;
+    }
+    rc = dir_remove_entry(&st, &old_slot);
+    if (rc != 0)
+        goto out;
+
+    if (same_dir) {
+        rc = stage_block(&st, new_slot.split_block, &new_image);
+        if (rc != 0)
+            goto out;
+        rc = update_dir_record(&st, old_parent, &old_dir,
+                               new_slot.split_block, new_image);
+    } else {
+        rc = stage_block(&st, new_slot.split_block, &new_image);
+        if (rc == 0)
+            rc = update_dir_record(&st, new_parent, &new_dir,
+                                   new_slot.split_block, new_image);
+        if (rc != 0)
+            goto out;
+        rc = stage_block(&st, old_slot.entry_block, &old_image);
+        if (rc == 0)
+            rc = update_dir_record(&st, old_parent, &old_dir,
+                                   old_slot.entry_block, old_image);
+        if (rc != 0)
+            goto out;
+
+        if (is_dir) {
+            struct dir_slot dotdot;
+
+            rc = adjust_dir_links(&st, old_parent, -1);
+            if (rc != 0)
+                goto out;
+            rc = adjust_dir_links(&st, new_parent, 1);
+            if (rc != 0)
+                goto out;
+
+            rc = load_dir_inode(&st, child_inode, &child_dir);
+            if (rc != 0)
+                goto out;
+            rc = load_inode_extents(&st, &child_dir, st.leaf);
+            if (rc != 0)
+                goto out;
+            rc = dir_scan(&st, &child_dir, "..", dirent_len(".."), &dotdot);
+            if (rc != 0)
+                goto out;
+            if (dotdot.found_inode == 0) {
+                rc = -EINVAL;
+                goto out;
+            }
+            rc = stage_block(&st, dotdot.entry_block, &new_image);
+            if (rc != 0)
+                goto out;
+            de = (struct jexfs3_dirent *)(new_image + dotdot.entry_off);
+            de->inode = new_parent;
+            rc = update_dir_record(&st, child_inode, &child_dir,
+                                   dotdot.entry_block, new_image);
+        }
+    }
+    if (rc != 0)
+        goto out;
+
+commit:
+    if (st.staged_count > sb->journal_blocks - 3u) {
+        rc = -ENOSPC;
+        goto out;
+    }
+    rc = commit_metadata(&st);
+
+out:
+    release_state(&st);
+    if (grew)
+        io->free(grown_image);
+    return rc;
+}
+

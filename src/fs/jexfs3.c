@@ -34,10 +34,17 @@ static int fs3_mounted;
 static int fs3_sb_ready;
 static int fs3_lock_ready;
 
-/* The cache is shared by every reader; fs3_lock serialises access. */
+/* The data cache is shared by every reader; fs3_lock serialises access. */
 static uint8_t fs3_cache[JEXFS3_BLOCK_SIZE] __attribute__((aligned(16)));
 static uint32_t fs3_cache_block;
 static int fs3_cache_valid;
+
+/* A depth-2 extent walk needs a root and one leaf at the same time, so it
+ * cannot reuse the single data cache.  Two dedicated buffers cover every
+ * depth the format supports. */
+static uint8_t fs3_ext_cache[2][JEXFS3_BLOCK_SIZE] __attribute__((aligned(16)));
+static uint32_t fs3_ext_cache_block[2];
+static int fs3_ext_cache_valid[2];
 
 static mutex_t fs3_lock;
 
@@ -57,6 +64,30 @@ static int cache_fill(uint32_t block)
         return -EIO;
     fs3_cache_block = block;
     fs3_cache_valid = 1;
+    return 0;
+}
+
+static void invalidate_ext_caches(void)
+{
+    fs3_ext_cache_valid[0] = 0;
+    fs3_ext_cache_valid[1] = 0;
+}
+
+/*
+ * ext_cache_fill - load an extent block into one of the two tree caches.
+ *
+ * Like cache_fill, range enforcement starts once the superblock is known.
+ */
+static int ext_cache_fill(uint32_t slot, uint32_t block)
+{
+    if (fs3_ext_cache_valid[slot] && fs3_ext_cache_block[slot] == block)
+        return 0;
+    if (fs3_sb_ready && block >= fs3_sb.total_blocks)
+        return -EINVAL;
+    if (fs3_dev.read_block(fs3_dev.ctx, block, fs3_ext_cache[slot]) != 0)
+        return -EIO;
+    fs3_ext_cache_block[slot] = block;
+    fs3_ext_cache_valid[slot] = 1;
     return 0;
 }
 
@@ -80,16 +111,17 @@ static int extent_range_ok(const struct jexfs3_extent *ext)
 }
 
 /*
- * extent_block_check - validate an already-loaded leaf extent block.
+ * extent_block_check - validate a loaded extent block at a given depth.
  *
- * The block sits in fs3_cache; callers parse entries from there without
- * another fill, so the contents cannot change underneath them.
+ * The block sits in one of the tree caches; callers parse entries from it
+ * without another fill, so the contents cannot change underneath them.
  */
-static int extent_block_check(const struct jexfs3_extent_block *eb)
+static int extent_block_check(const struct jexfs3_extent_block *eb,
+                              uint16_t expected_depth)
 {
     uint32_t crc;
 
-    if (eb->magic != JEXFS3_EXTENT_MAGIC || eb->depth != 1 ||
+    if (eb->magic != JEXFS3_EXTENT_MAGIC || eb->depth != expected_depth ||
         eb->count == 0 || eb->count > JEXFS3_EXTENT_ENTRIES)
         return -EINVAL;
     crc = jexfs3_crc_zeroed(eb, JEXFS3_BLOCK_SIZE,
@@ -99,20 +131,24 @@ static int extent_block_check(const struct jexfs3_extent_block *eb)
     return 0;
 }
 
-static int extent_block_load(uint32_t block,
+static int extent_block_load(uint32_t block, uint16_t expected_depth,
+                             uint32_t slot,
                              const struct jexfs3_extent_block **out)
 {
     int rc;
 
+    if (slot >= 2)
+        return -EINVAL;
     if (block < fs3_sb.first_data_block ||
         block >= fs3_sb.total_blocks - 1u)
         return -EINVAL;
-    rc = cache_fill(block);
+    rc = ext_cache_fill(slot, block);
     if (rc != 0)
         return rc;
-    if (extent_block_check((const struct jexfs3_extent_block *)fs3_cache) != 0)
+    if (extent_block_check((const struct jexfs3_extent_block *)
+                           fs3_ext_cache[slot], expected_depth) != 0)
         return -EINVAL;
-    *out = (const struct jexfs3_extent_block *)fs3_cache;
+    *out = (const struct jexfs3_extent_block *)fs3_ext_cache[slot];
     return 0;
 }
 
@@ -120,6 +156,7 @@ static int extents_check_nolock(const struct jexfs3_inode *inode,
                                 uint32_t *data_blocks)
 {
     uint64_t expected64;
+    uint64_t extra = inode->dir_hash_root != 0 ? 1u : 0u;
     uint32_t expected;
     uint32_t logical = 0;
     uint32_t total = 0;
@@ -133,13 +170,50 @@ static int extents_check_nolock(const struct jexfs3_inode *inode,
         return -EINVAL;
     expected = (uint32_t)expected64;
 
-    if (inode->extent_depth > 1)
+    if (inode->extent_depth > 2)
         return -EINVAL;
 
-    if (inode->extent_depth == 1) {
+    if (inode->extent_depth == 2) {
+        const struct jexfs3_extent_block *root;
+        uint32_t leaves = 0;
+
+        if (extent_block_load(inode->extent_root, 2, 0, &root) != 0)
+            return -EINVAL;
+        for (i = 0; i < root->count; i++) {
+            const struct jexfs3_extent *inner = &root->entries[i];
+            const struct jexfs3_extent_block *leaf;
+            uint64_t leaf_end;
+            uint32_t j;
+
+            /* An interior entry names a child extent block, so the data
+             * range checks do not apply to it.  Its logical coverage must
+             * fit the u16 length field and match the leaf exactly. */
+            if (inner->length == 0 || inner->flags != 0 ||
+                inner->physical < fs3_sb.first_data_block ||
+                inner->physical >= fs3_sb.total_blocks - 1u ||
+                inner->logical != logical)
+                return -EINVAL;
+            leaf_end = (uint64_t)inner->logical + inner->length;
+            if (extent_block_load(inner->physical, 1, 1, &leaf) != 0)
+                return -EINVAL;
+            for (j = 0; j < leaf->count; j++) {
+                const struct jexfs3_extent *ext = &leaf->entries[j];
+
+                if (extent_range_ok(ext) != 0 || ext->logical != logical)
+                    return -EINVAL;
+                logical += ext->length;
+                total += ext->length;
+            }
+            if (logical != leaf_end)
+                return -EINVAL;
+            leaves++;
+        }
+        if (inode->blocks != (uint64_t)total + 1u + leaves + extra)
+            return -EINVAL;
+    } else if (inode->extent_depth == 1) {
         const struct jexfs3_extent_block *eb;
 
-        if (extent_block_load(inode->extent_root, &eb) != 0)
+        if (extent_block_load(inode->extent_root, 1, 0, &eb) != 0)
             return -EINVAL;
         for (i = 0; i < eb->count; i++) {
             const struct jexfs3_extent *ext = &eb->entries[i];
@@ -149,6 +223,8 @@ static int extents_check_nolock(const struct jexfs3_inode *inode,
             logical += ext->length;
             total += ext->length;
         }
+        if (inode->blocks != (uint64_t)total + 1u + extra)
+            return -EINVAL;
     } else {
         if (inode->extent_count > JEXFS3_INLINE_EXTENTS)
             return -EINVAL;
@@ -160,11 +236,11 @@ static int extents_check_nolock(const struct jexfs3_inode *inode,
             logical += ext->length;
             total += ext->length;
         }
+        if (inode->blocks != (uint64_t)total + extra)
+            return -EINVAL;
     }
 
     if (total != expected)
-        return -EINVAL;
-    if (inode->blocks != (uint64_t)total + (inode->extent_depth ? 1u : 0u))
         return -EINVAL;
 
     *data_blocks = total;
@@ -176,10 +252,42 @@ static int bmap_nolock(const struct jexfs3_inode *inode, uint32_t logical,
 {
     uint32_t i;
 
+    if (inode->extent_depth == 2) {
+        const struct jexfs3_extent_block *root;
+        const struct jexfs3_extent_block *leaf;
+        const struct jexfs3_extent *inner = NULL;
+
+        if (extent_block_load(inode->extent_root, 2, 0, &root) != 0)
+            return -EIO;
+        for (i = 0; i < root->count; i++) {
+            const struct jexfs3_extent *e = &root->entries[i];
+
+            if (logical >= e->logical &&
+                (uint64_t)logical < (uint64_t)e->logical + e->length) {
+                inner = e;
+                break;
+            }
+        }
+        if (!inner)
+            return -EIO;
+        if (extent_block_load(inner->physical, 1, 1, &leaf) != 0)
+            return -EIO;
+        for (i = 0; i < leaf->count; i++) {
+            const struct jexfs3_extent *ext = &leaf->entries[i];
+
+            if (logical >= ext->logical &&
+                (uint64_t)logical < (uint64_t)ext->logical + ext->length) {
+                *physical = ext->physical + (logical - ext->logical);
+                return 0;
+            }
+        }
+        return -EIO;
+    }
+
     if (inode->extent_depth == 1) {
         const struct jexfs3_extent_block *eb;
 
-        if (extent_block_load(inode->extent_root, &eb) != 0)
+        if (extent_block_load(inode->extent_root, 1, 0, &eb) != 0)
             return -EIO;
         for (i = 0; i < eb->count; i++) {
             const struct jexfs3_extent *ext = &eb->entries[i];
@@ -471,6 +579,7 @@ int jexfs3_mount(const struct jexfs3_device *dev)
 
     fs3_dev = *dev;
     fs3_cache_valid = 0;
+    invalidate_ext_caches();
     fs3_sb_ready = 0;
 
     rc = cache_fill(0);
@@ -518,6 +627,7 @@ int jexfs3_mount(const struct jexfs3_device *dev)
         if (jinfo.replayed) {
             stage = "superblock after replay";
             fs3_cache_valid = 0;
+            invalidate_ext_caches();
             rc = cache_fill(0);
             if (rc != 0)
                 goto fail;
@@ -567,6 +677,7 @@ int jexfs3_mount(const struct jexfs3_device *dev)
 fail:
     pr_err("mount failed at %s: %d\n", stage, rc);
     fs3_cache_valid = 0;
+    invalidate_ext_caches();
     fs3_sb_ready = 0;
     memset(&fs3_dev, 0, sizeof(fs3_dev));
     return rc;
@@ -579,6 +690,7 @@ void jexfs3_unmount(void)
     mutex_lock(&fs3_lock);
     fs3_mounted = 0;
     fs3_cache_valid = 0;
+    invalidate_ext_caches();
     fs3_sb_ready = 0;
     memset(&fs3_dev, 0, sizeof(fs3_dev));
     mutex_unlock(&fs3_lock);
@@ -605,6 +717,83 @@ int jexfs3_superblock(struct jexfs3_superblock *out)
 }
 
 /*
+ * dirhash_lookup_nolock - look up a name in a directory's hash index.
+ *
+ * Returns 1 and sets *child when found, 0 when the index has no such name,
+ * or a negative error if the index is unreadable (the caller then falls
+ * back to a linear scan of the dirent chain).
+ */
+static int dirhash_lookup_nolock(const struct jexfs3_inode *dir,
+                                 const char *name, uint32_t len,
+                                 uint32_t *child)
+{
+    const struct jexfs3_dirhash_block *hb;
+    const struct jexfs3_dirhash_entry *he;
+    uint32_t hash = jexfs3_dirhash(name, len);
+    uint32_t cur;
+    uint32_t physical;
+    int rc;
+
+    if (dir->dir_hash_root < fs3_sb.first_data_block ||
+        dir->dir_hash_root >= fs3_sb.total_blocks - 1u)
+        return -EINVAL;
+    rc = cache_fill(dir->dir_hash_root);
+    if (rc != 0)
+        return rc;
+    hb = (const struct jexfs3_dirhash_block *)fs3_cache;
+
+    if (hb->magic != JEXFS3_DIRHASH_MAGIC ||
+        hb->bucket_count != JEXFS3_DIRHASH_BUCKETS ||
+        hb->entry_count == 0 || hb->entry_count > JEXFS3_DIRHASH_ENTRIES ||
+        hb->entry_count != dir->dir_hash_count)
+        return -EINVAL;
+    if (jexfs3_crc_zeroed(hb, JEXFS3_BLOCK_SIZE,
+                          JEXFS3_DIRHASH_CHECKSUM_OFF) != hb->checksum)
+        return -EINVAL;
+
+    cur = hb->buckets[hash % JEXFS3_DIRHASH_BUCKETS];
+    while (cur != 0) {
+        uint32_t idx = cur - 1;
+        uint32_t logical;
+        uint16_t offset;
+        uint32_t indexed_inode;
+        const struct jexfs3_dirent *de;
+
+        if (idx >= hb->entry_count)
+            return -EINVAL;
+        he = &hb->entries[idx];
+        if (he->hash != hash) {
+            cur = he->next;
+            continue;
+        }
+
+        /* Snapshot the entry before bmap/cache_fill reuse fs3_cache. */
+        logical = he->logical;
+        offset = he->offset;
+        indexed_inode = he->inode;
+        if (logical >= blocks_for_size(dir->size) ||
+            (offset & 3u) != 0 ||
+            offset > JEXFS3_BLOCK_SIZE - JEXFS3_DIRENT_MIN)
+            return -EINVAL;
+        rc = bmap_nolock(dir, logical, &physical);
+        if (rc != 0)
+            return rc;
+        rc = cache_fill(physical);
+        if (rc != 0)
+            return rc;
+        de = (const struct jexfs3_dirent *)(fs3_cache + offset);
+        if (de->rec_len < JEXFS3_DIRENT_MIN ||
+            de->name_len != len || de->inode == 0 ||
+            memcmp(de->name, name, len) != 0 ||
+            de->inode != indexed_inode)
+            return -EINVAL;
+        *child = de->inode;
+        return 1;
+    }
+    return 0;
+}
+
+/*
  * lookup_nolock - resolve an absolute path.  The caller holds fs3_lock.
  */
 static int lookup_nolock(const char *path, uint32_t *inode_out)
@@ -625,6 +814,7 @@ static int lookup_nolock(const char *path, uint32_t *inode_out)
     }
 
     while (*p) {
+        struct jexfs3_inode dir_inode;
         uint32_t len = 0;
         uint64_t cookie = 0;
         uint32_t child = 0;
@@ -640,18 +830,35 @@ static int lookup_nolock(const char *path, uint32_t *inode_out)
         while (*p == '/')
             p++;
 
-        for (;;) {
-            char entry[JEXFS3_NAME_MAX + 1];
+        rc = inode_read_nolock(current, &dir_inode);
+        if (rc != 0)
+            return rc;
 
-            rc = readdir_nolock(current, &cookie, entry, sizeof(entry),
-                                &child, &type);
-            if (rc < 0)
-                return rc;
-            if (rc == 0)
-                break;
-            if (strcmp(entry, name) == 0) {
+        /* A valid hash index answers with one block read; a broken one
+         * falls back to the linear chain, which is always authoritative. */
+        if (dir_inode.dir_hash_root != 0) {
+            rc = dirhash_lookup_nolock(&dir_inode, name, len, &child);
+            if (rc > 0) {
                 found = 1;
-                break;
+            } else if (rc == 0) {
+                return -ENOENT;
+            }
+        }
+
+        if (!found) {
+            for (;;) {
+                char entry[JEXFS3_NAME_MAX + 1];
+
+                rc = readdir_nolock(current, &cookie, entry, sizeof(entry),
+                                    &child, &type);
+                if (rc < 0)
+                    return rc;
+                if (rc == 0)
+                    break;
+                if (strcmp(entry, name) == 0) {
+                    found = 1;
+                    break;
+                }
             }
         }
         if (!found)
@@ -816,6 +1023,48 @@ int jexfs3_replace_file(uint32_t index, const void *buf, uint64_t size)
     rc = jexfs3_image_replace_file(&fs3_sb, &io, index, buf, size);
     /* The transaction rewrote metadata behind the cache's back. */
     fs3_cache_valid = 0;
+    invalidate_ext_caches();
+    mutex_unlock(&fs3_lock);
+    return rc;
+}
+
+int jexfs3_write_file(uint32_t index, const void *buf, uint64_t size,
+                      uint64_t offset)
+{
+    struct jexfs3_write_io io;
+    int rc;
+
+    if (!buf && size != 0)
+        return -EINVAL;
+    if (!fs3_mounted)
+        return -ENODEV;
+    if (!fs3_dev.write_block)
+        return -EROFS;
+
+    mutex_lock(&fs3_lock);
+    fs3_write_io(&io);
+    rc = jexfs3_image_write_file(&fs3_sb, &io, index, buf, size, offset);
+    fs3_cache_valid = 0;
+    invalidate_ext_caches();
+    mutex_unlock(&fs3_lock);
+    return rc;
+}
+
+int jexfs3_truncate(uint32_t index, uint64_t size)
+{
+    struct jexfs3_write_io io;
+    int rc;
+
+    if (!fs3_mounted)
+        return -ENODEV;
+    if (!fs3_dev.write_block)
+        return -EROFS;
+
+    mutex_lock(&fs3_lock);
+    fs3_write_io(&io);
+    rc = jexfs3_image_truncate_file(&fs3_sb, &io, index, size);
+    fs3_cache_valid = 0;
+    invalidate_ext_caches();
     mutex_unlock(&fs3_lock);
     return rc;
 }
@@ -841,6 +1090,7 @@ int jexfs3_create_file(const char *path, uint32_t *inode_out)
         fs3_write_io(&io);
         rc = jexfs3_image_create_file(&fs3_sb, &io, parent, name, &inode);
         fs3_cache_valid = 0;
+        invalidate_ext_caches();
     }
     mutex_unlock(&fs3_lock);
 
@@ -869,6 +1119,94 @@ int jexfs3_unlink_file(const char *path)
         fs3_write_io(&io);
         rc = jexfs3_image_unlink_file(&fs3_sb, &io, parent, name);
         fs3_cache_valid = 0;
+        invalidate_ext_caches();
+    }
+    mutex_unlock(&fs3_lock);
+    return rc;
+}
+
+int jexfs3_create_dir(const char *path, uint32_t *inode_out)
+{
+    char name[JEXFS3_NAME_MAX + 1];
+    struct jexfs3_write_io io;
+    uint32_t parent;
+    uint32_t inode = 0;
+    int rc;
+
+    if (!path)
+        return -EINVAL;
+    if (!fs3_mounted)
+        return -ENODEV;
+    if (!fs3_dev.write_block)
+        return -EROFS;
+
+    mutex_lock(&fs3_lock);
+    rc = lookup_parent_nolock(path, &parent, name);
+    if (rc == 0) {
+        fs3_write_io(&io);
+        rc = jexfs3_image_create_dir(&fs3_sb, &io, parent, name, &inode);
+        fs3_cache_valid = 0;
+        invalidate_ext_caches();
+    }
+    mutex_unlock(&fs3_lock);
+
+    if (rc == 0 && inode_out)
+        *inode_out = inode;
+    return rc;
+}
+
+int jexfs3_unlink_dir(const char *path)
+{
+    char name[JEXFS3_NAME_MAX + 1];
+    struct jexfs3_write_io io;
+    uint32_t parent;
+    int rc;
+
+    if (!path)
+        return -EINVAL;
+    if (!fs3_mounted)
+        return -ENODEV;
+    if (!fs3_dev.write_block)
+        return -EROFS;
+
+    mutex_lock(&fs3_lock);
+    rc = lookup_parent_nolock(path, &parent, name);
+    if (rc == 0) {
+        fs3_write_io(&io);
+        rc = jexfs3_image_unlink_dir(&fs3_sb, &io, parent, name);
+        fs3_cache_valid = 0;
+        invalidate_ext_caches();
+    }
+    mutex_unlock(&fs3_lock);
+    return rc;
+}
+
+int jexfs3_rename(const char *old_path, const char *new_path)
+{
+    char old_name[JEXFS3_NAME_MAX + 1];
+    char new_name[JEXFS3_NAME_MAX + 1];
+    struct jexfs3_write_io io;
+    uint32_t old_parent;
+    uint32_t new_parent;
+    int rc;
+
+    if (!old_path || !new_path)
+        return -EINVAL;
+    if (!fs3_mounted)
+        return -ENODEV;
+    if (!fs3_dev.write_block)
+        return -EROFS;
+
+    mutex_lock(&fs3_lock);
+    rc = lookup_parent_nolock(old_path, &old_parent, old_name);
+    if (rc == 0)
+        rc = lookup_parent_nolock(new_path, &new_parent, new_name);
+    if (rc == 0) {
+        fs3_write_io(&io);
+        rc = jexfs3_image_rename(&fs3_sb, &io, old_parent, old_name,
+                                 new_parent, new_name);
+        fs3_cache_valid = 0;
+        invalidate_ext_caches();
     }
     mutex_unlock(&fs3_lock);
     return rc;
@@ -1025,6 +1363,30 @@ static int verify_nolock(void)
         }
 
         if (type == JEXFS3_TYPE_DIR) {
+            if (inode.dir_hash_root != 0) {
+                const struct jexfs3_dirhash_block *hb;
+
+                if (inode.dir_hash_root < fs3_sb.first_data_block ||
+                    inode.dir_hash_root >= fs3_sb.total_blocks - 1u) {
+                    rc = -EINVAL;
+                    goto out;
+                }
+                rc = cache_fill(inode.dir_hash_root);
+                if (rc != 0)
+                    goto out;
+                hb = (const struct jexfs3_dirhash_block *)fs3_cache;
+                if (hb->magic != JEXFS3_DIRHASH_MAGIC ||
+                    hb->bucket_count != JEXFS3_DIRHASH_BUCKETS ||
+                    hb->entry_count == 0 ||
+                    hb->entry_count > JEXFS3_DIRHASH_ENTRIES ||
+                    hb->entry_count != inode.dir_hash_count ||
+                    jexfs3_crc_zeroed(hb, JEXFS3_BLOCK_SIZE,
+                                      JEXFS3_DIRHASH_CHECKSUM_OFF) !=
+                        hb->checksum) {
+                    rc = -EINVAL;
+                    goto out;
+                }
+            }
             rc = verify_dir_nolock(index, &inode, reachable);
             if (rc != 0)
                 goto out;

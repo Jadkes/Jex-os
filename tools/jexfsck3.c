@@ -52,6 +52,7 @@ static int dirs_checked;
 static int compare_sources;
 static uint64_t data_blocks_used;
 static uint32_t extent_blocks_used;
+static uint32_t dirhash_blocks_used;
 static uint8_t *seen_inodes;
 static uint8_t *used_blocks;
 
@@ -174,6 +175,43 @@ static int mark_blocks(const struct jexfs3_extent *e, const char *what)
 }
 
 /**
+ * check_extent_block - validate one extent block and mark it used.
+ *
+ * Shared by depth-1 leaves and the depth-2 root and leaves so every level
+ * gets the same magic, depth, count and checksum checks.
+ */
+static struct jexfs3_extent_block *check_extent_block(uint32_t block,
+                                                      uint16_t depth,
+                                                      const char *path)
+{
+    uint8_t *blk = block_ptr(block);
+    struct jexfs3_extent_block *eb;
+    uint32_t crc;
+
+    if (!blk)
+        return NULL;
+    eb = (struct jexfs3_extent_block *)blk;
+    crc = jexfs3_crc_zeroed(eb, JEXFS3_BLOCK_SIZE,
+                            JEXFS3_EXTENT_CHECKSUM_OFF);
+    if (eb->magic != JEXFS3_EXTENT_MAGIC || eb->depth != depth ||
+        eb->count == 0 || eb->count > JEXFS3_EXTENT_ENTRIES) {
+        report("%s: bad extent block header at %u", path, block);
+        return NULL;
+    }
+    if (crc != eb->checksum) {
+        report("%s: extent block %u checksum mismatch", path, block);
+        return NULL;
+    }
+    if (used_blocks[block / 8] & (1u << (block % 8))) {
+        report("%s: extent block %u reused", path, block);
+        return NULL;
+    }
+    used_blocks[block / 8] |= (uint8_t)(1u << (block % 8));
+    extent_blocks_used++;
+    return eb;
+}
+
+/**
  * check_inode_extents - Validate the extent list and mark the data blocks.
  *
  * Also checks that the extents cover logical blocks 0..n-1 exactly with no
@@ -186,38 +224,69 @@ static int check_inode_extents(const struct jexfs3_inode *inode,
                                    / JEXFS3_BLOCK_SIZE);
     uint32_t next_logical = 0;
     uint32_t count = 0;
+    uint32_t metadata = 0;
 
-    if (inode->extent_depth > 1) {
+    if (inode->extent_depth > 2) {
         report("%s: unsupported extent depth %u", path, inode->extent_depth);
         return -1;
     }
 
-    if (inode->extent_depth == 1) {
-        uint8_t *blk = block_ptr(inode->extent_root);
-        if (!blk)
-            return -1;
-        struct jexfs3_extent_block *eb = (struct jexfs3_extent_block *)blk;
+    if (inode->extent_depth == 2) {
+        struct jexfs3_extent_block *root =
+            check_extent_block(inode->extent_root, 2, path);
 
-        uint32_t crc = jexfs3_crc_zeroed(eb, JEXFS3_BLOCK_SIZE,
-                                         JEXFS3_EXTENT_CHECKSUM_OFF);
-        if (eb->magic != JEXFS3_EXTENT_MAGIC || eb->depth != 1 ||
-            eb->count == 0 || eb->count > JEXFS3_EXTENT_ENTRIES) {
-            report("%s: bad extent block header", path);
+        if (!root)
             return -1;
-        }
-        if (crc != eb->checksum) {
-            report("%s: extent block checksum mismatch", path);
-            return -1;
-        }
-        if (used_blocks[inode->extent_root / 8]
-            & (1u << (inode->extent_root % 8))) {
-            report("%s: extent block %u reused", path, inode->extent_root);
-            return -1;
-        }
-        used_blocks[inode->extent_root / 8] |=
-            (uint8_t)(1u << (inode->extent_root % 8));
-        extent_blocks_used++;
+        metadata++;
+        for (uint32_t i = 0; i < root->count; i++) {
+            const struct jexfs3_extent *inner = &root->entries[i];
+            struct jexfs3_extent_block *leaf;
+            uint64_t leaf_end;
 
+            if (inner->length == 0 || inner->flags != 0 ||
+                inner->physical < sb.first_data_block ||
+                inner->physical >= total_blocks - 1) {
+                report("%s: bad interior extent %u", path, i);
+                return -1;
+            }
+            if (inner->logical != next_logical) {
+                report("%s: interior hole/overlap at logical %u", path,
+                       next_logical);
+                return -1;
+            }
+            leaf_end = (uint64_t)inner->logical + inner->length;
+            leaf = check_extent_block(inner->physical, 1, path);
+            if (!leaf)
+                return -1;
+            metadata++;
+            for (uint32_t j = 0; j < leaf->count; j++) {
+                const struct jexfs3_extent *e = &leaf->entries[j];
+
+                if (extent_ok(e, path) != 0)
+                    return -1;
+                if (e->logical != next_logical) {
+                    report("%s: extent hole/overlap at logical %u", path,
+                           next_logical);
+                    return -1;
+                }
+                if (mark_blocks(e, path) != 0)
+                    return -1;
+                next_logical += e->length;
+                count += e->length;
+            }
+            if (next_logical != leaf_end) {
+                report("%s: leaf coverage mismatch at logical %u", path,
+                       next_logical);
+                return -1;
+            }
+        }
+    } else if (inode->extent_depth == 1) {
+        struct jexfs3_extent_block *eb =
+            check_extent_block(inode->extent_root, 1, path);
+
+        if (!eb)
+            return -1;
+        metadata++;
         for (uint32_t i = 0; i < eb->count; i++) {
             if (extent_ok(&eb->entries[i], path) != 0)
                 return -1;
@@ -258,7 +327,11 @@ static int check_inode_extents(const struct jexfs3_inode *inode,
         return -1;
     }
 
-    uint32_t metadata = inode->extent_depth == 1 ? 1 : 0;
+    /* A directory hash index is metadata charged to inode->blocks too. */
+    if ((inode->mode & JEXFS3_TYPE_MASK) == JEXFS3_TYPE_DIR &&
+        inode->dir_hash_root != 0)
+        metadata++;
+
     if (inode->blocks != count + metadata) {
         report("%s: inode->blocks %llu, extents %u + %u metadata", path,
                (unsigned long long)inode->blocks, count, metadata);
@@ -287,6 +360,23 @@ static int bmap(const struct jexfs3_inode *inode, uint32_t logical,
     if (!blk)
         return -1;
     struct jexfs3_extent_block *eb = (struct jexfs3_extent_block *)blk;
+    if (inode->extent_depth == 2) {
+        struct jexfs3_extent_block *leaf = NULL;
+
+        for (uint32_t i = 0; i < eb->count; i++) {
+            const struct jexfs3_extent *e = &eb->entries[i];
+            if (logical >= e->logical && logical < e->logical + e->length) {
+                uint8_t *lb = block_ptr(e->physical);
+                if (!lb)
+                    return -1;
+                leaf = (struct jexfs3_extent_block *)lb;
+                break;
+            }
+        }
+        if (!leaf)
+            return -1;
+        eb = leaf;
+    }
     for (uint32_t i = 0; i < eb->count; i++) {
         const struct jexfs3_extent *e = &eb->entries[i];
         if (logical >= e->logical && logical < e->logical + e->length) {
@@ -553,6 +643,151 @@ static int check_dirent(uint32_t dir_index, uint32_t parent_index,
     return 0;
 }
 
+/*
+ * check_dirhash - Validate a directory's optional on-disk hash index.
+ *
+ * Every entry must name a real dirent whose name hashes consistently, the
+ * bucket chains must cover every entry exactly once, and no two entries may
+ * carry the same name.  The block is metadata, so it is marked used here.
+ */
+static int check_dirhash(const struct jexfs3_inode *inode, const char *path,
+                         uint32_t dirent_count, uint32_t data_blocks)
+{
+    struct jexfs3_dirhash_block *hb;
+    uint32_t block = inode->dir_hash_root;
+    uint8_t *blk = block_ptr(block);
+    uint8_t *visited;
+    uint32_t crc;
+    int rc = -1;
+
+    if (!blk)
+        return -1;
+    hb = (struct jexfs3_dirhash_block *)blk;
+    crc = jexfs3_crc_zeroed(hb, JEXFS3_BLOCK_SIZE,
+                            JEXFS3_DIRHASH_CHECKSUM_OFF);
+    if (hb->magic != JEXFS3_DIRHASH_MAGIC ||
+        hb->bucket_count != JEXFS3_DIRHASH_BUCKETS ||
+        hb->entry_count == 0 || hb->entry_count > JEXFS3_DIRHASH_ENTRIES) {
+        report("%s: bad hash index header at %u", path, block);
+        return -1;
+    }
+    if (crc != hb->checksum) {
+        report("%s: hash index %u checksum mismatch", path, block);
+        return -1;
+    }
+    if (inode->dir_hash_count != hb->entry_count) {
+        report("%s: hash count %u != index %u", path, inode->dir_hash_count,
+               hb->entry_count);
+        return -1;
+    }
+    if (hb->entry_count > dirent_count) {
+        report("%s: hash indexes %u entries but directory has %u", path,
+               hb->entry_count, dirent_count);
+        return -1;
+    }
+    if (used_blocks[block / 8] & (1u << (block % 8))) {
+        report("%s: hash block %u reused", path, block);
+        return -1;
+    }
+    used_blocks[block / 8] |= (uint8_t)(1u << (block % 8));
+    dirhash_blocks_used++;
+
+    visited = (uint8_t *)calloc(hb->entry_count, 1);
+    if (!visited) {
+        report("out of memory");
+        return -1;
+    }
+
+    for (uint32_t i = 0; i < hb->entry_count; i++) {
+        const struct jexfs3_dirhash_entry *he = &hb->entries[i];
+        struct jexfs3_dirent *de;
+        uint8_t *dblk;
+        uint32_t phys;
+        char name[JEXFS3_NAME_MAX + 1];
+
+        if (he->logical >= data_blocks || (he->offset & 3u) != 0 ||
+            he->offset > JEXFS3_BLOCK_SIZE - JEXFS3_DIRENT_MIN) {
+            report("%s: hash entry %u has bad location", path, i);
+            goto out;
+        }
+        if (bmap(inode, he->logical, &phys) != 0) {
+            report("%s: hash entry %u has no extent", path, i);
+            goto out;
+        }
+        dblk = block_ptr(phys);
+        if (!dblk)
+            goto out;
+        de = (struct jexfs3_dirent *)(dblk + he->offset);
+        if (de->rec_len < JEXFS3_DIRENT_MIN || de->inode == 0 ||
+            de->name_len == 0 ||
+            de->name_len > de->rec_len - JEXFS3_DIRENT_MIN) {
+            report("%s: hash entry %u names no dirent", path, i);
+            goto out;
+        }
+        if (de->inode != he->inode) {
+            report("%s: hash entry %u inode mismatch", path, i);
+            goto out;
+        }
+        memcpy(name, de->name, de->name_len);
+        name[de->name_len] = '\0';
+        if (jexfs3_dirhash(name, de->name_len) != he->hash) {
+            report("%s: hash entry %u name mismatch", path, i);
+            goto out;
+        }
+        /* FNV-1a collisions are legal; identical names are not. */
+        for (uint32_t j = 0; j < i; j++) {
+            const struct jexfs3_dirhash_entry *prev = &hb->entries[j];
+            struct jexfs3_dirent *pde;
+            uint8_t *pblk;
+            uint32_t pphys;
+
+            if (prev->hash != he->hash)
+                continue;
+            if (bmap(inode, prev->logical, &pphys) != 0)
+                goto out;
+            pblk = block_ptr(pphys);
+            if (!pblk)
+                goto out;
+            pde = (struct jexfs3_dirent *)(pblk + prev->offset);
+            if (pde->name_len == de->name_len &&
+                memcmp(pde->name, de->name, de->name_len) == 0) {
+                report("%s: duplicate name in hash index", path);
+                goto out;
+            }
+        }
+    }
+
+    /* Every bucket chain must be acyclic and visit in-range entries once. */
+    for (uint32_t b = 0; b < hb->bucket_count; b++) {
+        uint32_t cur = hb->buckets[b];
+        uint32_t steps = 0;
+
+        while (cur != 0) {
+            uint32_t idx = cur - 1;
+
+            if (idx >= hb->entry_count || visited[idx] ||
+                steps > hb->entry_count) {
+                report("%s: bad bucket %u chain", path, b);
+                goto out;
+            }
+            visited[idx] = 1;
+            steps++;
+            cur = hb->entries[idx].next;
+        }
+    }
+    for (uint32_t i = 0; i < hb->entry_count; i++) {
+        if (!visited[i]) {
+            report("%s: hash entry %u not in any bucket", path, i);
+            goto out;
+        }
+    }
+
+    rc = 0;
+out:
+    free(visited);
+    return rc;
+}
+
 /**
  * check_dir - Walk one directory and recurse into its children.
  */
@@ -588,6 +823,7 @@ static int check_dir(uint32_t inode_idx, uint32_t parent_index,
 
     uint64_t seen_bytes = 0;
     uint32_t logical = 0;
+    uint32_t real_entries = 0;
     while (seen_bytes < inode->size) {
         uint32_t phys;
         if (bmap(inode, logical, &phys) != 0) {
@@ -617,6 +853,8 @@ static int check_dir(uint32_t inode_idx, uint32_t parent_index,
             if (de->file_type == JEXFS3_DIRENT_DIR &&
                 strcmp(de->name, ".") != 0 && strcmp(de->name, "..") != 0)
                 child_dirs++;
+            if (de->inode != 0)
+                real_entries++;
             entries++;
             off += de->rec_len;
         }
@@ -624,6 +862,10 @@ static int check_dir(uint32_t inode_idx, uint32_t parent_index,
         logical++;
     }
     free(block_buf);
+
+    if (inode->dir_hash_root != 0 &&
+        check_dirhash(inode, path, real_entries, blocks) != 0)
+        return -1;
 
     uint16_t expected_links = (uint16_t)(2 + child_dirs);
     if (inode->links != expected_links) {
@@ -877,7 +1119,7 @@ int main(int argc, char **argv)
             bb_bits++;
     uint32_t expected_used = sb.first_data_block + 1
                              + (uint32_t)data_blocks_used
-                             + extent_blocks_used;
+                             + extent_blocks_used + dirhash_blocks_used;
     if (bb_bits != expected_used)
         report("block bitmap marks %u, expected %u", bb_bits, expected_used);
 
