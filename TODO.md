@@ -1,8 +1,11 @@
 # JexOS Roadmap
 
 The OS has evolved beyond the original v0.5 goals. Here's what's next.
+Current development focus has moved off JexFS v3 (paused below) to other
+parts of the OS; the deferred v3 items are recorded so they can be picked
+back up later.
 
-## 🚧 In Progress — JexFS v3 (target: v0.8)
+## ⏸ Paused — JexFS v3 (target: v0.8)
 
 JexFS v3 is a format break, not a tuning pass. It changes the four things
 that separate a major filesystem version from a point release: address
@@ -29,10 +32,38 @@ encryption, quotas, multi-device.
 | 2a | Journal format, shared replay, ordered-data rule, deterministic crash simulation | Every truncation point of a logged transaction replays to the old or the new state, never torn; a mid-apply crash is repaired; `make crash-sim` green | [x] |
 | 2b | Writable kernel path: allocation, metadata transactions, ordered data writes | Guest writes survive remount and a planted crash; `jexfsck3` clean | [x] |
 | 2c | File lifecycle: create and unlink with journalled inode and directory metadata | Create/unlink survive remount and every crash boundary; `jexfsck3` clean | [x] |
-| 3 | Extent tree, delayed allocation, hashed directories | Image larger than 64 MB; large-file metadata reads measurably lower | [ ] |
-| 4 | v2→v3 converter, persistence rewrite, docs | Existing `jexos.img` converts; `make deliver` round-trips | [ ] |
+| 2d | Offset writes and append: read, splice, recompose through the replacement path | Every crash budget leaves the old file or the complete new one; `jexfsck3` clean | [x] |
+| 2e | Directory creation and removal: "." and ".." block, parent link counts, empty-only removal | mkdir/rmdir survive remount and every crash boundary; `jexfsck3` clean | [x] |
+| 2f | Directory growth: append a block when no dirent tail has room | A full directory grows by one block, reads back and survives remount; every crash boundary replays clean | [x] |
+| 2g | Rename: in-place, cross-directory, directory reparenting and cycle check | Both names and link counts survive remount; every crash boundary leaves exactly one name | [x] |
+| 3a | Depth-2 extent trees: root + leaves, reader/writer/fsck support | A file with more than 255 runs mounts, verifies and reads across the leaf boundary; writer frees the tree on rewrite | [x] |
+| 3b | Delayed allocation: batch block claims at commit time | Fewer extent fragments for append-heavy workloads; `jexfsck3` and `j3crash` clean | [x] |
+| 3c | Hashed directories: optional on-disk hash index for name lookup | Lookup on a large directory reads one index block; remount and crash tests clean | [x] |
+| 4 | v2→v3 host converter + shared builder, docs | Existing `jexos.img` converts; `jexfsck3` verifies every file byte-for-byte; `make check-convert` green | [x] |
+| 5 | Truncate to an exact size through the replacement path | Shrink, zero-fill on extend, truncate to zero; remount and every crash boundary clean | [x] |
 
-Phase 1 is done. `src/include/jexfs3.h` defines the 4 KB-block format;
+**Status: paused.** Phases 0–5 are complete and committed. The three items
+below are parked, not cancelled; rough sizes are included so a future
+session can decide what to pick up.
+
+### Deferred v3 work
+
+- **Symbolic links** (~600–900 LOC): new mode bit and dirent type, target
+  inline in the inode's 124 reserved bytes with data-block overflow,
+  `symlink`/`readlink` APIs, path resolution with a loop limit, fsck target
+  checks, `mkjexfs3` option, selftest and crash scenario. v2 has no symlink
+  type, so `jexfs2to3` needs no changes for this.
+- **Hard links** (~500–800 LOC): the inode already has a `uint16_t links`
+  field, so no format change is needed; requires a second-dirent writer,
+  `link()` kernel API, unlink that decrements instead of freeing, and an
+  fsck cross-check of link counts against dirent scans.
+- **Live v3 rootfs** (~1,000–1,700 LOC): a real block-device mount adapter
+  (`jexfs3_mount()` currently takes only file/RAM callbacks), migration of
+  ~65 v2 call sites in `shell.c`/`fs.c`/tests, and boot, persistence and
+  delivery changes. Highest risk of the three — needs an explicit decision
+  before starting.
+
+All phases through 5 are done and committed. `src/include/jexfs3.h` defines the 4 KB-block format;
 `tools/mkjexfs3.c` packs a tree (inline extents, with a 255-entry leaf
 when a file needs more than four) and reserves 16 spare inodes with clear
 bitmap bits so a built image can accept new files; `tools/jexfsck3.c`
@@ -55,12 +86,22 @@ inline-extent and leaf-extent files, truncates one to zero, remounts,
 and reads the new contents back. A fourth creates two files, writes one
 through the replacement path, unlinks it, proves readdir skips the free
 entry, remounts, and checks that a read-only device refuses both
-lifecycle calls. `make crash-sim` replays all truncation points of a real
-transaction, repairs a mid-apply crash, then crashes the real file
-writer, creator and unlinker at every block-write boundary and runs the
-full verifier over all 91 resulting images. Flipping one byte in file
-data or an inode makes the host verifier fail. Format details are in
-`docs/jexfs-v3.md`.
+lifecycle calls. A fifth appends to a file, overwrites its middle, and
+writes past EOF so a zero gap is materialised, then remounts and reads
+the result back. A sixth creates a directory, verifies its `.` and `..`
+entries, refuses to remove it while a file or subdirectory remains,
+removes the tree and checks the link counts across a remount. A seventh
+creates files in a directory whose dirent tail is full, confirms the
+appended block, remounts and frees the tree again. An eighth renames a
+file in place, moves one across directories, reparents a directory,
+rejects a cycle and checks the result after a remount. `make crash-sim`
+replays all truncation points of a real transaction, repairs a mid-apply
+crash, then crashes the real file writer, creator, unlinker, offset
+writer, truncater, directory creator/remover, directory grower, renamer
+and a depth-2 file rewrite at every block-write boundary and runs the full
+verifier over all 255 resulting images, including a create in a hashed directory.
+Flipping one byte in file data or an inode makes the host verifier fail.
+Format details are in `docs/jexfs-v3.md`.
 
 ## ✅ Completed Milestones
 

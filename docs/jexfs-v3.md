@@ -50,7 +50,7 @@ records that were never written.
 | 16 | `total_bytes` | `total_blocks * block_size` |
 | 24 | `uuid[16]` | Name-based, derived from the packed tree |
 | 40 | `generation` | Bumped when the superblock itself changes |
-| 44 | `feature_compat` | Read/write-compatible features (0 today) |
+| 44 | `feature_compat` | Read/write-compatible features (`DIRHASH` = 0x1) |
 | 48 | `feature_ro_compat` | Read-only-compatible features (0 today) |
 | 52 | `feature_incompat` | Unknown bit means "do not mount" |
 | 56 | `inode_count` | Inode records in the table |
@@ -74,9 +74,11 @@ records that were never written.
 Required incompat bits are `EXTENTS` (0x1) and `CRC32C` (0x2).
 `JOURNAL` (0x4) is set exactly when `journal_blocks != 0`; a set bit
 without a region, or a region without the bit, is an invalid superblock.
-A mount also requires the metadata layout to match the block counts
-implied by `inode_count`, `total_blocks` and `journal_blocks`, and the
-backup superblock to match the primary byte-for-byte.
+`DIRHASH` (0x1) is a compat bit: it marks directories that carry a hash
+index, but readers may ignore it and scan the dirent chain instead.  A
+mount also requires the metadata layout to match the block counts implied
+by `inode_count`, `total_blocks` and `journal_blocks`, and the backup
+superblock to match the primary byte-for-byte.
 
 ## Inode (256 bytes)
 
@@ -88,15 +90,22 @@ backup superblock to match the primary byte-for-byte.
 | 8 | `flags` | Reserved, 0 |
 | 12 | `generation` | Per-inode generation |
 | 16 | `size` | File or directory size in bytes (64-bit) |
-| 24 | `blocks` | Allocated 4 KB blocks, including a leaf extent block |
+| 24 | `blocks` | Allocated 4 KB blocks, including every extent block |
 | 32 | `data_crc` | crc32c over exactly `size` bytes of file/directory data |
 | 36,40,44 | `atime`, `ctime`, `mtime` | Seconds |
-| 48 | `extent_count` | Inline extents, or entries in the root leaf |
-| 50 | `extent_depth` | 0 = inline only, 1 = one leaf level |
-| 52 | `extent_root` | Leaf block number, 0 when inline |
+| 48 | `extent_count` | Inline extents, or entries in the root extent block |
+| 50 | `extent_depth` | 0 = inline, 1 = leaf, 2 = root + leaves |
+| 52 | `extent_root` | Root/leaf extent block number, 0 when inline |
 | 56 | `inline_extents[4]` | Four 16-byte extents |
 | 120 | `checksum` | crc32c over the 256-byte inode, this field zeroed |
-| 124 | `reserved[132]` | Zero |
+| 124 | `dir_hash_root` | Hash index block, 0 when none |
+| 128 | `dir_hash_count` | Number of indexed entries |
+| 130 | `dir_hash_flags` | Reserved, 0 |
+| 132 | `reserved[124]` | Zero |
+
+`dir_hash_root` and the fields after it only apply to directories; files
+leave them zero.  `inode->blocks` counts the hash block in addition to the
+data blocks and extent blocks.
 
 ## Extents
 
@@ -110,23 +119,33 @@ struct jexfs3_extent {
 };
 ```
 
-An inode holds up to four inline extents.  A file needing more gets one
-leaf block holding up to 255 entries; `extent_depth` is 1 and
-`extent_root` names that block.  Deeper trees are reserved for phase 3,
-and the reader rejects a depth it does not know.
+An inode holds up to four inline extents (depth 0).  A file needing more
+gets one leaf block of up to 255 data extents (depth 1).  Above 255 runs
+the tree gains a root (depth 2): each root entry's `physical` field names
+a leaf extent block, while `logical` and `length` describe that leaf's
+logical data coverage.  A leaf's coverage is limited by the u16 `length`
+field, so the builder caps leaves at `min(65535 / max_run, 255)` runs.
+The kernel reader, writer and host verifier all reject a depth above 2.
 
 The extent list must:
 - start at logical block 0 and be contiguous with no holes or overlaps,
 - cover exactly `ceil(size / 4096)` blocks,
 - point at or above `first_data_block` and end below `backup_block`,
-- account for `inode->blocks` as data blocks plus one when a leaf exists.
+- account for `inode->blocks` as data blocks plus the number of extent
+  blocks (one for depth 1, one root plus one per leaf for depth 2).
 
-An extent leaf block is:
+An extent block is:
 
 ```
-magic (0x5845334A "J3EX"), depth (1), count, checksum at offset 8,
+magic (0x5845334A "J3EX"), depth (1 or 2), count, checksum at offset 8,
 reserved, then 255 extent entries
 ```
+
+Depth 2 uses two extent-block caches in the reader so a root and one leaf
+can be held at once; the writer keeps one root buffer plus one leaf
+buffer and rewrites the file contiguously back to depth 0.  The
+`jexfs3_depth2` kernel test reads a 260-block file built with `--split=1`
+across a block boundary, the leaf 0/1 boundary and EOF, then remounts.
 
 ## Directories
 
@@ -153,6 +172,44 @@ shifting later entries or shrinking the directory, which keeps deletion
 to one block image and one journal transaction.  Creating a file reuses a
 free entry whole when it fits, or splits the unused tail of an existing
 entry.
+
+### Optional hash index
+
+`mkjexfs3 --hash` builds a one-block FNV-1a hash index for each directory
+that has more than two entries and at most 191.  The superblock sets the
+compat feature bit `JEXFS3_FEATURE_COMPAT_DIRHASH` when any directory is
+indexed; readers that do not understand the flag simply scan the dirent
+chain.  An index is acceleration, never the authority: the kernel verifies
+the name and inode in the target dirent before returning a hit, and falls
+back to a linear scan if the index is unreadable.
+
+```
+struct jexfs3_dirhash_block {          /* 4096 bytes */
+    uint32_t magic;                    /* "J3DH" */
+    uint16_t bucket_count;             /* 256 */
+    uint16_t entry_count;              /* 1..191 */
+    uint32_t checksum;                 /* crc32c, this field zeroed */
+    uint32_t reserved;
+    uint32_t buckets[256];             /* entry index + 1, 0 = empty */
+    struct {
+        uint32_t hash;                 /* FNV-1a over the name bytes */
+        uint32_t logical;              /* directory data block */
+        uint16_t offset;               /* byte offset in that block */
+        uint16_t next;                 /* chain index + 1, 0 = end */
+        uint32_t inode;                /* expected dirent inode */
+    } entries[191];
+};
+```
+
+A lookup hashes the name, walks that bucket's chain, and reads one
+directory data block for a candidate.  `jexfsck3` checks the checksum,
+bucket chains, name/hash agreement, duplicates and block accounting;
+the kernel checks the header and checksum on verify and again on lookup.
+Any directory write drops the index: `update_dir_record()` clears
+`dir_hash_root`, frees the block in the staged bitmap and decrements
+`inode->blocks`.  This keeps the writer simple — it never has to maintain
+a sorted or chained index — at the cost of one index rebuild (by the next
+`mkjexfs3`) after a directory changes.
 
 ## Checksums
 
@@ -222,9 +279,24 @@ committed transaction does not require write access at all.
 ## Writing files
 
 Phase 2b replaces the contents of an existing regular file; phase 2c
-creates and unlinks them.  Offset writes, rename, directory creation and
-truncate-by-offset are still ahead; a zero-length replacement is a
-truncate.
+creates and unlinks them; phase 2d writes a range or appends; phase 2e
+creates and removes empty directories; phase 2f grows a directory whose
+dirent tail is full; phase 2g renames and moves entries.  Truncating to
+an exact size reads the kept prefix and feeds it to the replacement
+path, so shrinking, extending with zeroes and truncating to zero all
+inherit the same crash guarantee.
+
+An offset write is a recomposition rather than an in-place edit: the
+writer reads the old bytes, splices the new range, fills a gap past EOF
+with zeroes, and hands the result to the replacement path.  That costs
+one full read and one full rewrite, but it inherits the replacement's
+crash proof exactly — a crash leaves the old file or the complete new
+one, and no data block that the old inode still references is touched
+before the commit.  In-place edits are not possible while
+`data_crc` covers the whole file: data written before a metadata commit
+would not match the old crc, so a crash would leave a verifiable
+disagreement rather than an old-or-new state.  The in-place append fast
+path arrives with the extent-tree work in phase 3.
 
 The write path lives in `src/fs/jexfs3_write.c` and is shared by the
 kernel and the host tools.  A replacement:
@@ -265,23 +337,52 @@ Creation and unlinking share the same staging rules:
   extent blocks to the block bitmap, clears the inode-bitmap bit and
   updates the parent crc, again in one transaction.  The inode record is
   left on disk; a clear bitmap bit means it is not in use.
-- The parent directory must already have a free entry or enough unused
-  tail in an existing entry.  Growing a directory (allocating data
-  blocks and updating its extent list) is not implemented yet, so a full
-  directory fails with `-ENOSPC` rather than being resized.
+- If the parent has no free entry and no used entry with enough unused
+  tail, `dir_grow` appends one data block.  Its first dirent covers the
+  whole block and holds the new name; the block is written and flushed
+  before any metadata is logged, so an uncommitted attempt leaves only
+  an unreferenced free block.  The last inline extent is extended when
+  the new block is physically contiguous with it, and a fifth
+  non-contiguous run fails with `-ENOSPC` until the phase-3 extent tree
+  lands.  Staged bitmap images are consulted during allocation so two
+  allocations in one transaction cannot reuse the same block.
 
-Both operations stage every metadata block they touch and commit them
-together, so the inode bitmap, block bitmap, inode records and directory
-cannot disagree after a crash.  The journal can hold 64 data blocks; an
-operation that would need more (a very wide block bitmap or a parent
-directory in another inode-table block) fails with `-ENOSPC`.
+Creating a directory allocates one data block holding `.` and `..`, with
+`..` stretched to the block end exactly as `mkjexfs3` writes it.  The
+block is written and flushed before the inode that names it is logged,
+then the inode bitmap, block bitmap, new inode, parent dirent and parent
+inode commit together.  The parent's link count rises by one, because a
+directory's links are 2 plus its subdirectory count.  Removing a
+directory requires that count to be exactly 2 and that a scan of its data
+find nothing but `.` and `..`; otherwise it fails with `-ENOTEMPTY`.  An
+accepted removal drops the entry, lowers the parent's link count, returns
+the child's data block to the bitmap and clears its inode bit in the same
+transaction.
+
+A rename moves only the dirent: the inode and its data blocks do not
+change.  A rename in one directory rewrites the existing dirent when the
+new name fits it, otherwise it grows the directory while removing the old
+entry in the same transaction.  A move across directories adds the new
+dirent, removes the old one, and, for a directory, rewrites its `..` entry
+and adjusts both parents' link counts.  A target name that already exists
+returns `-EEXIST`, and a directory cannot be moved into its own subtree.
+Directory checksums are computed over staged block images as well as the
+device, so two edits to one directory in a single transaction produce the
+right `data_crc`.
+
+Every one of these operations stages each metadata block it touches and
+commits them together, so the inode bitmap, block bitmap, inode records
+and directory cannot disagree after a crash.  The journal can hold 64
+data blocks; an operation that would need more (a very wide block bitmap
+or a parent directory in another inode-table block) fails with `-ENOSPC`.
 
 ## Host tools
 
 ```bash
-./build/tools/mkjexfs3 <out.img> <blocks> [--split=N] [--journal=N] <dir...>
+./build/tools/mkjexfs3 <out.img> <blocks> [--split=N] [--journal=N] [--hash] <dir...>
+./build/tools/jexfs2to3 <v2.img> <v3.img> [--tree DIR] [--journal=N] [--hash]
 ./build/tools/jexfsck3 <image.img> [--replay] [dir...]
-./build/tools/j3crash <image.img> [--out DIR]
+./build/tools/j3crash <image.img> [--out DIR] [--depth2] [--hash]
 ```
 
 `mkjexfs3` merges one or more source directories into the image root and
@@ -289,10 +390,23 @@ packs regular files and directories.  `--split=N` caps each extent at N
 blocks, which is how the test image gets a file with five extents and a
 leaf block; production images leave it unset so files are one extent when
 possible.  `--journal=N` reserves N blocks (0, or at least 4) and writes
-an empty journal header.  The builder refuses files that need more than
-255 extents (a deeper tree is phase 3).  It reserves 16 spare inodes past
-the packed tree, with their bitmap bits clear, so a freshly built image
-can accept new files without being rebuilt.
+an empty journal header.  Above 255 runs the builder emits a depth-2 root
+plus leaves.  It reserves 16 spare inodes past the packed tree, with their
+bitmap bits clear, so a freshly built image can accept new files without
+being rebuilt.  The format implementation is in `tools/jexfs3_image.c`;
+both `mkjexfs3` and `jexfs2to3` call it so they emit identical metadata.
+
+`jexfs2to3` converts an existing v2 image.  It walks every directory
+reachable from the v2 root through the same direct/single/double-indirect
+mapping the kernel uses, extracts the files into a host tree, then calls
+the shared builder.  The output keeps the source byte capacity (a 64 MiB
+v2 image at 1 KB/block becomes a 64 MiB v3 image at 4 KB/block), gets a
+64-block journal by default, and can carry hash indexes with `--hash`.
+`--tree DIR` keeps the extracted tree; without it a temporary tree is
+removed after the build.  Handing that tree to `jexfsck3` verifies every
+converted file byte-for-byte, so `make check-convert` converts `jexos.img`
+and checks the result in one step.  Mode bits, uid/gid and timestamps use
+the builder defaults — the converter's contract is the tree and contents.
 
 `jexfsck3` validates both superblocks, the layout, every used inode and
 extent checksum, coverage and bounds, directory chains and link counts,
@@ -302,7 +416,7 @@ missing or extra entries.  A pending transaction is reported, not
 applied, unless `--replay` is given; replay calls the same code the
 kernel uses at mount.
 
-`j3crash` runs three scenarios.  First it logs a two-block transaction
+`j3crash` runs ten scenarios.  First it logs a two-block transaction
 (a generation bump written to both superblock copies), then replays every
 truncation point of it against a scratch copy.  Each prefix stands for a
 crash boundary; every resulting image must hold either the old generation
@@ -325,12 +439,52 @@ an empty file; a crashed unlink must keep the file with its old contents
 or remove it completely.  The verifier then checks the inode and block
 bitmaps and the directory chain of every resulting image.
 
-`make check-v3` builds the test tree and image and runs the verifier.
-`make crash-sim` runs `j3crash`, writes all 91 crash images, and runs the
-full verifier with `--replay` over each one.
-`make FLAVOR=test run-test` packs two images into the v2 test rootfs:
-`/jexfs3.img` (the extent test) and `/jexfs3-journal.img` (a 48-block
-image with an 8-block journal).  The kernel test mounts the first image,
+The fourth scenario crashes `jexfs3_image_write_file()` while appending
+to `hello.txt` and while overwriting the middle of `inline.bin`.  The
+recomposition passes through the replacement path, so every budget must
+leave the old file or the complete new one; the expected bytes are
+recomposed by the checker from the image, not taken from the writer.
+
+The fifth scenario crashes `jexfs3_image_create_dir()` and
+`jexfs3_image_unlink_dir()`.  A crashed mkdir must leave the entry absent
+or a complete directory with its one data block; a crashed rmdir must
+keep it untouched or remove it.  Every image then goes through
+`jexfsck3`, which checks the parent's link count as well as the bitmaps.
+
+The sixth scenario creates a 255-character name in `growth/`, which the
+test image builds with 15 such names so its one block has only 108 bytes
+of tail.  The create must append a block; a crashed attempt must replay
+to the one-block directory with no new entry or to the complete two-block
+directory with the file.
+
+The seventh scenario renames a file in place and moves a directory into
+another parent.  At every write boundary the inode must be reachable by
+exactly one of the two names, and a moved directory's `..` must name the
+parent that the replayed transaction chose.
+
+The eighth scenario, enabled by `--depth2`, rewrites a 260-block file
+whose extents need a root and two leaves.  Replay must leave the old tree
+or the complete small file, with every freed block back in the bitmap.
+
+The ninth scenario, enabled by `--hash`, creates a file in a directory
+with an on-disk hash index.  Replay must leave the old directory with its
+index intact or the complete new one with the index dropped and its block
+freed.  Both dedicated images are verified by `jexfsck3 --replay` at every
+write boundary.
+
+A tenth scenario truncates `hello.txt` through
+`jexfs3_image_truncate_file()`.  Replay must leave the old file or the
+complete shortened one.
+
+`make check-v3` builds the test trees and images and runs the verifier
+over each.  `make crash-sim` runs `j3crash` over the main image, the
+depth-2 image with `--depth2` and the hash image with `--hash`, writes all
+255 crash images, and runs the full verifier with `--replay` over each one.
+`make FLAVOR=test run-test` packs four images into the v2 test rootfs:
+`/jexfs3.img` (the extent test), `/jexfs3-journal.img` (a 48-block
+image with an 8-block journal), `/jexfs3-deep.img` (260 one-block
+extents behind a root and two leaves) and `/jexfs3-hash.img` (root and
+nested hash indexes over 34 files).  The kernel test mounts the first image,
 then copies the second into a RAM buffer so it can log a transaction, tear
 off its commit block, mount (must ignore it), restore the commit, mount
 again (must replay it exactly once), and finally confirm that a pending
@@ -338,7 +492,16 @@ transaction on a read-only device fails with `-EROFS`.  A further test
 creates two files, writes one through `jexfs3_replace_file()`, unlinks
 it, walks the directory (the free entry must not appear), remounts and
 confirms the surviving file, and checks that a read-only device refuses
-create and unlink.
+create and unlink.  Another appends, overwrites a middle range and writes
+past EOF, then checks the zero-filled gap and the remounted bytes.  The
+one creates a directory, checks `.` and `..`, refuses `rmdir` while a
+file or subdirectory remains, removes the tree, and confirms the link
+counts and the remount.  Another creates a file in the full `growth/`
+directory, verifies the appended block through `readdir` and a remount,
+then frees the whole tree again.  The last renames a file in place and
+into another directory, forces a rename that has to grow its directory,
+moves a directory and checks its `..`, rejects a cycle and verifies after
+remount.
 
 ## Kernel API
 
@@ -349,8 +512,13 @@ create and unlink.
 - `jexfs3_lookup(path, &inode)`
 - `jexfs3_read_file(inode, buf, size, offset)`
 - `jexfs3_replace_file(inode, buf, size)`
+- `jexfs3_write_file(inode, buf, size, offset)`
+- `jexfs3_truncate(inode, size)`
 - `jexfs3_create_file(path, &inode)`
 - `jexfs3_unlink_file(path)`
+- `jexfs3_create_dir(path, &inode)`
+- `jexfs3_unlink_dir(path)`
+- `jexfs3_rename(old_path, new_path)`
 - `jexfs3_readdir(inode, &cookie, name, cap, &child, &type)`
 - `jexfs3_verify()`
 
@@ -368,8 +536,10 @@ types, and confirms every allocated inode is reachable from the root.
 `src/include/jexfs3_journal.h` exposes the shared journal API
 (`check`, `replay`, `write`, `clear`) used by the kernel, `jexfsck3` and
 `j3crash`.  `src/include/jexfs3_write.h` exposes the shared image writer
-(`jexfs3_image_replace_file`, `jexfs3_image_create_file`,
-`jexfs3_image_unlink_file`) used by the kernel wrapper and `j3crash`.
+(`jexfs3_image_replace_file`, `jexfs3_image_write_file`,
+`jexfs3_image_create_file`, `jexfs3_image_unlink_file`,
+`jexfs3_image_create_dir`, `jexfs3_image_unlink_dir`) used by the kernel
+wrapper and `j3crash`.
 One implementation of each rule means the verifier cannot accept a
 transaction the kernel would reject.
 
@@ -382,10 +552,21 @@ transaction the kernel would reject.
 | 2a | Journal format, shared replay, deterministic crash simulation | done |
 | 2b | Writable kernel path (allocation, metadata transactions) | done |
 | 2c | File lifecycle: create and unlink | done |
-| 3 | Extent tree, delayed allocation, hashed directories | planned |
-| 4 | v2→v3 converter, persistence rewrite | planned |
+| 2d | Offset writes and append (copy-on-write recomposition) | done |
+| 2e | Directory creation and removal | done |
+| 2f | Directory growth by appending one block | done |
+| 2g | Rename, cross-directory moves and directory reparenting | done |
+| 3a | Depth-2 extent trees (root + leaves), reader/writer/fsck | done |
+| 3b | Delayed allocation (whole-file COW with contiguous commit) | done |
+| 3c | Optional on-disk directory hash indexes | done |
+| 4 | v2→v3 host converter + shared builder, docs | done |
+| 5 | Truncate to an exact size (replacement path) | done |
 
-Phase 2b replaces existing regular files and phase 2c creates and
-unlinks them.  Renaming files, offset writes, directory creation and
-removal, symbolic links and hard links are still ahead; the shared
-writer is the place those operations will build on.
+Phase 2b replaces existing regular files, phase 2c creates and unlinks
+them, phase 2d writes ranges and appends, phase 2e creates and removes
+empty directories, phase 2f grows a full directory by one block, and
+phase 2g renames and moves entries.  Phase 4 adds a host v2→v3 converter
+whose output is verified byte-for-byte by `jexfsck3`; the live rootfs
+still boots v2.  Truncating to an exact size is in, with a crash scenario
+at every write boundary.  Symbolic links and hard links are still ahead;
+the shared writer is the place those operations will build on.
