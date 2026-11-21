@@ -9,7 +9,7 @@ listed, the source of truth is the `TODO.md` bullet.
 
 | Failure | Root cause / fix | Status / commit |
 |---|---|---|
-| `help` output overwrites and ghosts previous text in `make run-gfx` | `gfb_scroll()` advanced by 16 raster lines but copied only 1; copy `GFB_CELL_H * stride` per text row | FIXED, uncommitted — [FIXED-001](FIXED-001-gfx-console-scroll-one-raster-line.md) |
+| `help` output overwrites and ghosts previous text in `make run-gfx` | `gfb_scroll()` advanced by 16 raster lines but copied only 1; copy `GFB_CELL_H * stride` per text row | FIXED `91b3fd9` / `54830e3` — [FIXED-001](FIXED-001-gfx-console-scroll-one-raster-line.md) |
 | Mapping LFB at a 4 MB boundary would corrupt recursive page-table scratch | Use `0xF0001000`, one page off the PDE base | AVOIDED — [AVOIDED-001](AVOIDED-001-gfx-lfb-pte0-self-map-collision.md) |
 | Duplicate first prompt in gfx startup capture | Likely `shell_init()` + `shell_loop()` both print a prompt | OPEN — [OPEN-002](OPEN-002-gfx-startup-duplicate-prompt.md) |
 

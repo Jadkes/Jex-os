@@ -1,8 +1,8 @@
 # FIXED-001 — framebuffer console scroll copied one raster line
 
-Status: FIXED (visual confirmation still owed by user)
+Status: FIXED
 First seen: 2026-11-21
-Commit: uncommitted at time of writing
+Commit: `91b3fd9` (console code), `54830e3` (regression checker)
 Severity: wrong output / visible corruption
 Subsystem: drivers/terminal.c, gfx framebuffer console
 

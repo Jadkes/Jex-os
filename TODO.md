@@ -111,14 +111,13 @@ Backed by a reusable `libgfx` (core primitives, input events, widgets),
 not a desktop environment. Architecture and decisions: `docs/gfx.md`.
 
 - [x] **Phase 0 — LFB + primitives + selftest**: DONE (`test-gfx`, `gfx-shot`)
-- [ ] **Phase 1 — framebuffer text console**: code + headless `test-gfx-console` pass (startup and scrolled `help` capture); `make run-gfx` visual check pending
-- [ ] **Phase 2 — runtime VBE mode switch spike**: text → LFB → text round trip from the text shell. No protected-mode BIOS path exists yet; needs a low-memory thunk, BSP-only with APs quiet, save/restore paging/GDT/IDT, failure leaves text shell alive. Headless screendump before/after/restore
+- [x] **Phase 1 — framebuffer text console**: DONE — headless `test-gfx-console` passes (startup and scrolled `help` capture) and `make run-gfx` visually confirmed with readable `help` / `free`
+- [x] **Phase 2 — runtime VBE mode switch spike**: DONE on one CPU — `make test-gfx-runtime` boots in text mode, enters LFB via the low-memory `int 10h` thunk, draws the selftest bars, restores text mode, verifies an invalid mode is rejected, and checks all three headless screendumps. `gfx_mode_enter()` refuses `cpu_count > 1` until AP quiescing lands; the failed-switch path leaves the shell alive
 - [ ] **Phase 3 — PS/2 mouse + input queue**: 3-byte relative packets, clipped pointer with save/restore, `input_event_t` queue (key/mouse), QEMU `mouse_move` headless verification
 - [ ] **Phase 4 — `libgfx` library**: integer-only. Core (surface, colour, line/rect/circle/triangle, blit + clipping, text using 8x16 font, offscreen + present) then widgets (window, button, menu, text field, focus/dispatch). Documented API + host tests
 - [ ] **Phase 5 — built-in apps + shell registry**: `src/apps/` + registry consulted by `execute_command()`; typing `paint` enters gfx, exit returns to text shell prompt; at least two apps share widgets
 - [ ] **Phase 6 — ring-3 ELF apps**: graphics/input syscalls, userspace `libgfx_user.a`, rootfs injection, name lookup without `./`, fault isolation
 - [ ] **Phase 7 — default boot decision**: explicit choice recorded in `docs/gfx.md`; no silent switch
-- [ ] **Visual phase 1 check**: run `make run-gfx`, confirm `help` / `free` readable, then mark phase 1 done here and in `docs/gfx.md`
 
 Explicit non-goals: full DE, window manager, splash screen, JexFS save/load
 for drawings, and switching `make run` to graphics without a phase-7 decision.
