@@ -4,9 +4,10 @@
  *
  * Purpose: Create/write/read/remove through the public (locking) API
  *          and verify byte-exact contents, including a write that
- *          spans the block-size boundary.  A second test runs two
- *          forked writers against separate files concurrently to
- *          smoke-test the fs_lock discipline.
+ *          spans the block-size boundary.  Path resolution is checked
+ *          for trailing-slash handling and directory type detection.
+ *          A further test runs two forked writers against separate
+ *          files concurrently to smoke-test the fs_lock discipline.
  */
 
 #include "test_suite.h"
@@ -17,6 +18,7 @@
 #include "task.h"
 #include <string.h>
 #include <stdint.h>
+#include <jexos/errno.h>
 
 #define TEST_FILE_BYTES 9000   /* crosses typical block boundaries */
 
@@ -110,9 +112,56 @@ static void test_jexfs_concurrent_writers(void)
     TEST_ASSERT(c0 == 0 && c1 == 0, "concurrent files not intact after write");
 }
 
+/*
+ * Path semantics: a trailing slash is a directory marker, not part of the
+ * name, and a directory's mode mixes its type with permission bits.
+ * Both were wrong in the shell: it compared the raw mode against the bare
+ * type constant, and the resolver counted the slash as a name byte.
+ */
+static void test_jexfs_path_semantics(void)
+{
+    struct jex_inode inode;
+    int dir;
+    int fd;
+
+    /* A previous aborted run may have left these behind. */
+    (void)jexfs_remove("selftest-dir");
+    (void)jexfs_remove("selftest-plain.bin");
+
+    TEST_ASSERT(jexfs_mkdir("selftest-dir") == 0, "mkdir failed");
+    dir = jexfs_open("selftest-dir");
+    TEST_ASSERT(dir >= 0, "created directory does not open");
+
+    jexfs_stat(dir, &inode);
+    TEST_ASSERT((inode.mode & JEXFS_TYPE_MASK) == JEXFS_TYPE_DIR,
+                "created directory has no directory type");
+    TEST_ASSERT(inode.mode != JEXFS_TYPE_DIR,
+                "directory mode equals the bare type constant");
+
+    TEST_ASSERT(jexfs_open("selftest-dir/") == dir,
+                "trailing slash lost the directory");
+    TEST_ASSERT(jexfs_open("selftest-dir//") == dir,
+                "repeated trailing slash lost the directory");
+    TEST_ASSERT(jexfs_open("/selftest-dir/") == dir,
+                "absolute path with trailing slash lost the directory");
+
+    fd = jexfs_create("selftest-plain.bin");
+    TEST_ASSERT(fd >= 0, "create failed");
+    TEST_ASSERT(jexfs_open("selftest-plain.bin/") == -ENOTDIR,
+                "trailing slash accepted a regular file");
+    TEST_ASSERT(jexfs_open("selftest-missing/") == -ENOENT,
+                "trailing slash invented a name");
+
+    TEST_ASSERT(jexfs_remove("selftest-plain.bin") == 0,
+                "file cleanup failed");
+    TEST_ASSERT(jexfs_remove("selftest-dir") == 0,
+                "directory cleanup failed");
+}
+
 void register_jexfs_tests(void)
 {
     test_register("jexfs_roundtrip", "9KB create/write/read/remove", test_jexfs_roundtrip);
     test_register("jexfs_remove_missing", "remove nonexistent fails cleanly", test_jexfs_remove_missing);
+    test_register("jexfs_path_semantics", "trailing slash and dir type checks", test_jexfs_path_semantics);
     test_register("jexfs_writers", "2 cpus write separate files", test_jexfs_concurrent_writers);
 }
