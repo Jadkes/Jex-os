@@ -399,12 +399,38 @@ static int jexfs_find_entry(uint32_t dir_ino, const char *name, uint16_t name_le
 
 static int open_nolock(const char *name)
 {
+    uint32_t dir;
+    size_t len;
+    int is_dir_form = 0;
+    int ino;
+
     if (!jexfs_mounted) return -ENODEV;
     if (!name || name[0] == '\0') return (int)cwd_inode;
-    uint32_t dir = (name[0] == '/') ? 1 : cwd_inode;
-    if (name[0] == '/') name++;
-    if (name[0] == '\0') return 1;
-    return jexfs_find_entry(dir, name, (uint16_t)strlen(name));
+
+    dir = (name[0] == '/') ? 1u : cwd_inode;
+    while (*name == '/') name++;
+
+    /* A trailing slash marks the target as a directory; it is not a byte
+     * of the entry name.  Dropping it here keeps "banana/" and "banana"
+     * the same lookup, and repeated slashes collapse the same way. */
+    len = strlen(name);
+    while (len > 0 && name[len - 1] == '/') {
+        len--;
+        is_dir_form = 1;
+    }
+    if (len == 0) return (int)dir;
+    if (len > 255) return -ENAMETOOLONG;
+
+    ino = jexfs_find_entry(dir, name, (uint16_t)len);
+    if (ino < 0 || !is_dir_form)
+        return ino;
+
+    /* POSIX: "file/" is ENOTDIR, not the file. */
+    struct jex_inode inode;
+    jexfs_read_inode_raw((uint32_t)ino, &inode);
+    if ((inode.mode & JEXFS_TYPE_MASK) != JEXFS_TYPE_DIR)
+        return -ENOTDIR;
+    return ino;
 }
 
 static int jexfs_read_nolock(int inode_idx, void *buffer, uint32_t size, uint32_t offset)
