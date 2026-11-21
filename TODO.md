@@ -103,19 +103,25 @@ verifier over all 255 resulting images, including a create in a hashed directory
 Flipping one byte in file data or an inode makes the host verifier fail.
 Format details are in `docs/jexfs-v3.md`.
 
-## 🖼 Graphics (flavor-gated)
+## Graphics (DOS-style app platform)
 
-A 640x480x32 linear framebuffer path lives in a separate `gfx` build; the
-normal boot keeps the VGA text console. Design, build contract and
-verification commands are in `docs/gfx.md`.
+The text shell is the normal boot experience. Graphics apps are launched by
+name, switch into a framebuffer mode, and return to the text shell on exit.
+Backed by a reusable `libgfx` (core primitives, input events, widgets),
+not a desktop environment. Architecture and decisions: `docs/gfx.md`.
 
-| Phase | Work | Exit criterion | Status |
-|---|---|---|---|
-| 0 | VBE request isolation, LFB mapping, primitives, pixel readback + screendump | `test-gfx` / `gfx-shot` green; normal boot unchanged; boot-to-shell < 1 s | [x] |
-| 1 | Framebuffer text console: 8x16 font, scrolling, software cursor, so the shell is usable in gfx mode | `help` / `free` readable in GTK window; `run-test` still green | [ ] |
-| 2 | PS/2 mouse driver + pointer drawing | Cursor tracks the QEMU mouse, coordinates reported on serial | [ ] |
-| 3 | Tiny paint app (mouse-driven canvas) | Draw / clear works in the gfx flavor | [ ] |
-| 4 | Decide whether gfx becomes the default boot | Explicit choice recorded in `docs/gfx.md`, no silent switch | [ ] |
+- [x] **Phase 0 — LFB + primitives + selftest**: DONE (`test-gfx`, `gfx-shot`)
+- [ ] **Phase 1 — framebuffer text console**: code + headless `test-gfx-console` pass (startup and scrolled `help` capture); `make run-gfx` visual check pending
+- [ ] **Phase 2 — runtime VBE mode switch spike**: text → LFB → text round trip from the text shell. No protected-mode BIOS path exists yet; needs a low-memory thunk, BSP-only with APs quiet, save/restore paging/GDT/IDT, failure leaves text shell alive. Headless screendump before/after/restore
+- [ ] **Phase 3 — PS/2 mouse + input queue**: 3-byte relative packets, clipped pointer with save/restore, `input_event_t` queue (key/mouse), QEMU `mouse_move` headless verification
+- [ ] **Phase 4 — `libgfx` library**: integer-only. Core (surface, colour, line/rect/circle/triangle, blit + clipping, text using 8x16 font, offscreen + present) then widgets (window, button, menu, text field, focus/dispatch). Documented API + host tests
+- [ ] **Phase 5 — built-in apps + shell registry**: `src/apps/` + registry consulted by `execute_command()`; typing `paint` enters gfx, exit returns to text shell prompt; at least two apps share widgets
+- [ ] **Phase 6 — ring-3 ELF apps**: graphics/input syscalls, userspace `libgfx_user.a`, rootfs injection, name lookup without `./`, fault isolation
+- [ ] **Phase 7 — default boot decision**: explicit choice recorded in `docs/gfx.md`; no silent switch
+- [ ] **Visual phase 1 check**: run `make run-gfx`, confirm `help` / `free` readable, then mark phase 1 done here and in `docs/gfx.md`
+
+Explicit non-goals: full DE, window manager, splash screen, JexFS save/load
+for drawings, and switching `make run` to graphics without a phase-7 decision.
 
 ## ✅ Completed Milestones
 

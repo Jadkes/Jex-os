@@ -1,27 +1,48 @@
-# Graphics — linear framebuffer path
+# Graphics — DOS-style shell and graphics app platform
 
-Graphics is a separate, flavor-gated build. The normal kernel keeps the
-VGA text console and never asks GRUB to switch video modes; `FLAVOR=gfx`
-requests a 640x480x32 linear framebuffer, maps it, and draws. Phase 0 is
-complete and committed (`ad6d0ee`, `2e27110`, `d956572`, `48d2995`).
+The goal is **not** a desktop environment. It is a DOS-like text shell that
+stays the normal boot experience, plus a reusable graphics library and apps
+that the user launches by typing their name. The shell owns the screen in
+text mode; a graphics app switches modes, takes over, and returns to the
+text shell on exit.
 
-This document records the decisions already made so they are not relitigated,
-and the exit criteria for the phases after phase 0. The phase table itself
-lives in `TODO.md` under "Graphics (flavor-gated)".
+Phase 0 is committed (`ad6d0ee`, `2e27110`, `d956572`, `48d2995`) and phase 1
+is implemented in code with headless checks passing, pending a visual
+confirmation. This document records the decisions made so they are not
+relitigated, the architecture, and the exit criteria for later phases. The
+phase table itself lives in `TODO.md` under "Graphics (DOS-style app
+platform)".
+
+## Decisions (locked)
+
+| Topic | Decision | Reason |
+|---|---|---|
+| App model | **Hybrid**: built-in apps registered with the shell first, ring-3 ELF apps later | Gets the DOS-style UX working with the current kernel; migrate once the syscall surface exists |
+| Screen model | **Runtime VBE switch**: text shell calls BIOS to enter 640x480x32 on app launch, back to text on exit | Authentic DOS behaviour; the normal boot never requests a graphics mode |
+| Library scope | **Core primitives + input events + widgets** | Enough to build several real apps; each app does not reinvent buttons and menus |
+| Default boot | Text shell stays the default; graphics is entered per-app | Matches the DOS model; no silent switch of `make run` |
+
+Explicit non-goals: full DE, window manager, splash screen, saving app data
+to JexFS unless asked, and switching the default boot without a separate
+decision.
 
 ## Phase table
 
 | Phase | Work | Exit criterion | Status |
 |---|---|---|---|
 | 0 | VBE request isolation, LFB mapping, primitives, pixel readback + screendump | `test-gfx` / `gfx-shot` green; normal boot unchanged; boot-to-shell < 1 s | done |
-| 1 | Framebuffer text console: 8x16 font, scrolling, software cursor, so the shell is usable in gfx mode | `help` / `free` readable in the GTK window; `run-test` still green | planned |
-| 2 | PS/2 mouse driver + pointer drawing | Cursor tracks the QEMU mouse, coordinates reported on serial | planned |
-| 3 | Tiny paint app (mouse-driven canvas) | Draw / clear works in the gfx flavor | planned |
-| 4 | Decide whether gfx becomes the default boot | Explicit choice recorded here, no silent switch | open |
+| 1 | Framebuffer text console: 8x16 font, scrolling, software cursor | `help` / `free` readable in GTK; `run-test` green | implemented, visual check pending |
+| 2 | **Runtime VBE mode switch spike**: text → LFB → text round trip on the BSP | Headless screendump proves both modes; APs unaffected; failed switch leaves text shell alive | planned |
+| 3 | PS/2 mouse driver + input event queue | Pointer follows QEMU mouse, events reported on serial, clipped to screen | planned |
+| 4 | `libgfx`: core primitives, text, blit, offscreen buffer, then widgets | Documented API; headless tests; two apps share the widget set | planned |
+| 5 | App registry + first built-in apps, launched by name from the shell | Typing `paint` enters graphics and exit returns to the text shell with the prompt intact | planned |
+| 6 | Ring-3 ELF apps: graphics/input syscalls + userspace lib + rootfs injection | An app built as ELF launches by name and uses the same lib; a crash does not kill the kernel | planned |
+| 7 | Decide whether graphics ever becomes the default boot | Explicit choice recorded here, no silent switch | open |
 
-Phase 1 is the priority: without a visible shell the gfx build is only a
-test pattern. Phases 2–3 are a single interactive feature split in two so
-the input path can be verified before the app is written.
+Phase 2 is first because every later phase depends on entering graphics
+from the text shell. It is a **spike with a fallback**, not a feature: if the
+BIOS path cannot be made reliable, the plan pauses for a decision rather
+than silently reverting to a separate gfx flavor.
 
 ## Build and boot contract
 
@@ -36,6 +57,11 @@ the input path can be verified before the app is written.
 gfx test kernel's are `0x00000007` with mode `640`, `480`, `32`.
 Gating matters: an unconditional VIDEO request would take the VGA text
 console away from every boot before a framebuffer console exists.
+
+These flavors are the **verification controls** for the pixel path, not the
+product. Phase 2 adds a runtime switch so the normal text-flavor shell can
+enter graphics. Until that exists, `make run-gfx` is the only way to see the
+framebuffer console.
 
 `make run-gfx` boots `build/run-jexos-gfx.iso` (no rootfs module) with the
 rootfs attached as `-hda`, and `GRUB_TIMEOUT=0`. Do not replace that with
@@ -70,7 +96,9 @@ window, so mapping the LFB at a PDE base would overwrite that self-map and
 break later non-current page-table access.
 
 Only direct-color 32 bpp is accepted. Text mode, packed 24 bpp and missing
-RGB field positions fail with a serial error and no drawing.
+RGB field positions fail with a serial error and no drawing. The runtime
+switch in phase 2 reuses this validation by feeding a freshly read mode
+block into `gfx_init()`.
 
 ## Driver API
 
@@ -91,9 +119,12 @@ framebuffer backend must be enabled after `gfx_init()` and must also work
 for later `terminal_initialize()` calls from `clear`, `panic` and the
 editor.
 
+Phase 4 grows a stable `src/include/libgfx.h` on top of these primitives;
+apps must not poke the LFB directly.
+
 ## Verification contract
 
-Headless evidence (both must stay green):
+Headless evidence (existing checks, must stay green):
 
 ```
 make test-gfx
@@ -116,62 +147,203 @@ points. It needs `socat` and `python3`. `test-gfx` needs neither.
 Visual evidence: `make run-gfx` opens a GTK window on purpose. The pattern
 is three full-height vertical bars — red (left), green (middle), blue
 (right) — with a 16x16 white square at the centre. Leftmost red was
-confirmed visually; the kernel readback and the screendump agree. This is
-the only target allowed to open a GUI window during routine verification.
+confirmed visually; the kernel readback and the screendump agree. With
+phase 1 the `gfx` flavor clears the bars and shows the framebuffer console;
+`gfx-test` still exits before that, so `gfx-shot` keeps its pattern. This
+is the only routine target allowed to open a GUI window.
 
 Regression checks after any graphics change: `make run-test` (normal text
 boot, no `[GFX]` lines, `SELFTEST PASS`), `make all` (0 warnings),
-`make check-v3` (0 failures).
+`make check-v3` (0 failures), and `make test-gfx-console`
+(`gfx-console: PASS`, `gfx-console-help: PASS`). The latter types `help`,
+waits for the pager, decodes the screendump with the kernel's 8x16 font, and
+fails if scrolled lines are duplicated, overwritten, or left as ghosts.
+
+New checks to add with their phases:
+
+- Phase 2: boot the **text** flavor headless, issue a mode switch through a
+  test command, screendump, verify text before and a known pattern after,
+  then switch back and verify text again. Failure path must stay in text.
+- Phase 3: QEMU `mouse_move` injection, verify the pointer pixels moved and
+  coordinates appeared on serial.
+- Phase 4: host-side tests for clipping/geometry plus a screendump of a
+  widget demo.
+- Phase 5: launch `paint` by name in headless QEMU, screendump, exit, and
+  confirm the text prompt returned.
+- Phase 6: launch the ELF version the same way and confirm a deliberate
+  fault in it does not take down the shell.
 
 ## Phase 1 design: framebuffer text console
 
-Keep the existing `terminal_*` API — roughly 600 call sites depend on it.
-Add a framebuffer backend selected by `gfx_is_ready()` inside
+The existing `terminal_*` API is unchanged — roughly 600 call sites depend
+on it. The framebuffer backend is selected by `gfx_is_ready()` inside
 `terminal_initialize()`, `terminal_putchar()`, `terminal_write()` and
-`terminal_setcolor()`, and leave the VGA text path as the default. Add a
-late `gfx_console_init()` after `gfx_init()` that switches the backend,
-clears the grid and redraws whatever has already been logged.
+`terminal_setcolor()`; the VGA text path stays the default.
+`gfx_console_init()` is called after `gfx_init()` to switch the backend,
+clear the grid and redraw what has already been logged. Messages logged
+before that switch are not redrawn; they remain in serial/klog and
+`dmesg` can replay them.
 
-Open details to settle before writing code:
+Decisions made during implementation:
 
-- **Font.** No glyph data exists in the tree today. Either vendor a freely
-  licensed 8x16 face with its source and licence recorded, or generate a
-  small 5x7 ASCII set in-tree. Do not copy an unclear-licence IBM VGA ROM.
-- **Grid.** 640x480 with 8x16 glyphs gives 80x30 cells, while the current
-  terminal constants are 80x25. Either keep the 80x25 contract and leave
-  the bottom 80 px unused, or introduce separate console dimensions.
-  Prefer keeping 80x25 so shell layout does not change.
-- **Cursor.** The VGA hardware cursor does not apply to an LFB. Draw a
-  software cursor (inverse cell or underline) and make `update_cursor()`
-  a no-op or redirect it.
-- **Scrolling and colour.** Move rows with a bulk copy through the mapped
-  LFB, not `putpixel` loops. Map the 16 VGA attribute colours through a
-  table built from `gfx_rgb()`; fg/bg come from the existing attribute byte.
+- **Font.** Rasterized Noto Sans Mono Regular, 8x16, SIL OFL 1.1. The
+  generated glyph data lives in `src/include/gfx_font.h` with source and
+  licence attribution; `third_party/NOTO-SANS-MONO-OFL.txt` carries the
+  licence. No IBM VGA ROM was copied.
+- **Grid.** 640x480 with 8x16 glyphs gives 80x30 cells, but the terminal
+  constants stay at 80x25 so shell layout does not change; the bottom
+  80 px are unused by the console.
+- **Cursor.** The VGA hardware cursor does not apply to an LFB. A software
+  underline cursor is drawn into the cell; `update_cursor()` is a no-op
+  for the framebuffer backend.
+- **Scrolling and colour.** Rows move with a bulk copy through the mapped
+  LFB, not `putpixel` loops. The copy covers all 16 raster lines of every
+  character cell; copying only the first line leaves the rest of each glyph
+  behind and corrupts the previous text row. The 16 VGA attribute colours
+  map through a table built from `gfx_rgb()`; fg/bg come from the existing
+  attribute byte.
+- **Repeated init.** `clear`, `panic` and the editor call
+  `terminal_initialize()` again; each call clears the framebuffer console
+  just like the VGA one, without reinitialising the LFB.
 
 Phase 1 is done when `help` and `free` are readable in the `make run-gfx`
 window, `run-test` is still green, and the normal boot still has no
 `[GFX]` output.
 
-## Phases 2–4
+## Architecture
 
-- **Phase 2 — PS/2 mouse.** Decode the 3-byte packet (buttons, X/Y deltas),
-  clip to the framebuffer, track a pointer as a small rectangle with
-  save/restore behind it. The PS/2 controller already exists; only the
-  mouse device and packet decoding are new. QEMU's default PS/2 mouse is
-  relative, so no absolute-coordinate shortcut.
-- **Phase 3 — Paint.** Mouse-driven canvas: colour selection from the
-  keyboard, draw/clear, and a small status line. Persistence through
-  JexFS is out of scope until someone asks for it.
-- **Phase 4 — Default boot.** Keep the builds separate until this phase is
-  explicitly decided. Switching the default boot is a visible change and
-  must not happen as a side effect of finishing the console.
+```
+text shell (VGA, normal boot)
+    │  user types "paint"
+    ▼
+app registry lookup ──► needs_gfx? ──► gfx_mode_enter()
+                                          │  BSP only, APs quiet
+                                          │  int 10h AX=4F02 BX=4142
+                                          │  re-read VBE mode block
+                                          │  map LFB, switch console
+                                          ▼
+                                    app->run(argc, argv)
+                                          │  libgfx core / input / widgets
+                                          ▼
+                                     gfx_mode_leave()
+                                          │  int 10h AX=4F02 BX=0003
+                                          │  re-init VGA terminal, redraw prompt
+                                          ▼
+text shell prompt restored
+```
+
+## Phase 2 — runtime VBE switch (foundation)
+
+There is no protected-mode BIOS call path in the tree today. Only the
+bootloader (`bootsect.s`, `loader.s`) and SMP trampoline contain real-mode
+code. The switch therefore needs new assembly infrastructure:
+
+- A low-memory thunk page (candidate: physical `0x9000`, one page) copied
+  from the kernel. It must not collide with the SMP trampoline at `0x1000`
+  or the loader's kernel buffer at `0x10000`.
+- BSP-only execution with interrupts off and paging temporarily disabled;
+  save/restore CR0, CR3, GDT and IDT. All APs must be quiet while the BSP is
+  in real mode, so graphics apps are pinned to the BSP.
+- VBE calls via `int 0x10`: `AX=0x4F02, BX=0x4142` to set the mode,
+  `AX=0x4F01` with `ES:DI` pointing at a low-memory buffer to read the mode
+  block back. The returned block is copied into kernel memory and fed to a
+  refactored `gfx_init()` that accepts mode info rather than fetching it
+  only from the multiboot structure.
+- Restore with `AX=0x4F02, BX=0x0003` (80x25 text), then
+  `terminal_initialize()` and a shell redraw.
+
+Fallback contract: if the mode set or mode-info read fails, log the failure
+on serial, leave the VGA text console untouched, and have the app launch
+return an error. The shell never dies because a graphics call failed.
+
+Risks to prove in the spike: low-memory conflicts, AP interference, BIOS
+availability (QEMU supports VBE 0x4142; real hardware may differ), and
+paging restore correctness. No app, library or widget code is written
+until this round trip is proven.
+
+## Phase 3 — input
+
+- PS/2 mouse: decode the 3-byte packet (buttons, X/Y deltas), clip to the
+  framebuffer, track a pointer as a small rectangle with save/restore
+  behind it. The PS/2 controller already exists; only the mouse device and
+  packet decoding are new. QEMU's default mouse is relative, so there is
+  no absolute-coordinate shortcut.
+- Keyboard: turn the existing scan-code path into key press/release events.
+- A single `input_event_t` queue (`INPUT_KEY`, `INPUT_MOUSE_MOVE`,
+  `INPUT_MOUSE_BUTTON`) with `input_poll()` / `input_wait()`. Apps consume
+  events; they do not read hardware directly.
+- QEMU monitor `mouse_move` gives headless verification of pointer tracking.
+
+## Phase 4 — `libgfx`
+
+Kernel-side library, integer-only (the kernel is built with `-mno-80387`).
+No floats in primitives, blending or geometry.
+
+**Core:** `gfx_surface_t` (dimensions, pitch, pixel pointer), colour packing
+and integer alpha blend, `clear`, `putpixel`, horizontal/vertical lines,
+Bresenham line, filled rect, circle, triangle, blit with clipping,
+`gfx_draw_text()` using the existing 8x16 font, offscreen surface and
+`gfx_present()` for double buffering.
+
+**Widgets:** window with title bar and close area, button with hit test,
+menu bar and pull-down, text field, label/panel, and a small dispatch loop
+that routes events to the focused widget. Widgets draw only through the
+core — no direct LFB writes.
+
+The API lives in `src/include/libgfx.h` with a header comment for every
+public function and host-side tests for clipping and geometry where
+practical. Headless PPM checks verify the rendered result.
+
+## Phase 5 — built-in apps, DOS style
+
+```c
+typedef struct {
+    const char* name;       /* typed in the shell */
+    const char* description;
+    int         needs_gfx;
+    int       (*run)(int argc, char** argv);
+} app_desc_t;
+```
+
+- `src/apps/` holds app implementations; a registry in `src/apps/apps.c`
+  lists name → entry point.
+- `execute_command()` in `src/bin/shell.c` consults the registry before its
+  long `strcmp` chain. A matching name calls `gfx_mode_enter()` when
+  `needs_gfx`, runs the app, then calls `gfx_mode_leave()` and redraws the
+  prompt.
+- App exit restores the text shell even on error. The shell prints a short
+  exit status if nonzero.
+- First apps: `paint` (draw, erase, colour select, clear) and one small
+  second app that reuses widgets, so the toolkit is proven to be shared.
+
+## Phase 6 — ring-3 ELF apps
+
+- Add syscalls wrapping the stable `libgfx` and input surfaces. Kernel apps
+  call the library directly; ELF apps call the same operations through
+  syscalls.
+- Build a userspace `libgfx_user.a` with the same headers, and link sample
+  apps into ELF binaries injected into the v2 rootfs by `mkjexfs`.
+- The shell already has `execve_file()` and a `./` fork path; add a small
+  app-directory lookup so typing a name finds the ELF without `./`.
+- Keep the built-in registry for tools that must stay in-kernel. A buggy
+  ELF app dies on its own; this is the point of the migration.
+
+## Phase 7 — default boot decision
+
+Record an explicit choice in this document: stay text-boot with per-app
+graphics, or make graphics the default. No code changes happen in this
+phase until that choice is made.
 
 ## Constraints
 
-- Kernel stays integer-only except `drivers/mp3.o`; the framebuffer path
-  uses no floating point.
+- Kernel stays integer-only except `drivers/mp3.o`; `libgfx` uses integer
+  and fixed-point math only.
+- Runtime VBE switching is BSP-only with APs quiet; graphics apps are pinned
+  to the BSP.
 - Never commit `config/` or `data/`.
-- Do not start a live v3 rootfs switch as part of graphics work.
-- Keep tests headless and serial-based; only `make run-gfx` opens a window.
+- Do not start a live v3 rootfs switch as part of graphics work; the v2 rootfs
+  stays live.
+- Keep routine verification headless and serial-based; only `make run-gfx`
+  and a future DOS-style visual check may open a GUI window.
 - Commit only on an explicit ask, split by concern, with no co-authored or
   assisted-by tags.
