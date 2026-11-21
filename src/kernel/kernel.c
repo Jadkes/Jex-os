@@ -178,6 +178,8 @@ void kernel_main(uint32_t magic, multiboot_info_t* mboot_info) {
         for (;;)
             __asm__ volatile("hlt");
 #endif
+        /* The test flavor exits above, so only the shell flavor sees this. */
+        gfx_console_init();
     }
 #endif
 

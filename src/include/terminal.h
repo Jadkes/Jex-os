@@ -18,6 +18,14 @@
  */
 void terminal_initialize(void);
 
+#ifdef JEXOS_GFX
+/**
+ * @brief Switch the terminal to the framebuffer backend after gfx_init().
+ * Safe to call repeatedly; it clears the console and resets the cursor.
+ */
+void gfx_console_init(void);
+#endif
+
 /**
  * @brief Set the default text color for subsequent output.
  * @param color VGA attribute byte (foreground/background).
