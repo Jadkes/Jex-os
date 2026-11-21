@@ -86,9 +86,14 @@ void print_logo(void);
 #define VGA_COLOR_WHITE          0x0F
 
 /* Shell UI constants */
-#define PROMPT_LEN          9
 #define SCREEN_COLS        80
 #define MORE_LINE_LIMIT    22
+
+/* The prompt names the working directory, but line editing redraws one
+ * row from the prompt length and cannot wrap.  Keep the path short and
+ * let a deep path keep its tail, which is the part that names the dir. */
+#define PROMPT_PATH_MAX    40
+#define PROMPT_SIZE        (PROMPT_PATH_MAX + 16)
 
 /* Default QEMU gateway octets (10.0.2.2) */
 #define DEFAULT_GW_OCTETS  ((10 << 24) | (0 << 16) | (2 << 8) | 2)
@@ -118,20 +123,51 @@ static int hist_pos = 0;
 int buffer_len = 0;
 int cursor_pos = 0;
 char shell_cwd[128] = "/";
+static char shell_prompt[PROMPT_SIZE];
+static int shell_prompt_len;
 static char tab_name_buf[32][256];
 
 /**
  * @brief List of supported shell commands.
  */
 static const char* shell_commands[] = {
-    "help", "ls", "cd", "touch", "mkdir", "vix", "cat", "cp", "mv", "rm",
+    "help", "ls", "cd", "pwd", "touch", "mkdir", "vix", "cat", "cp", "mv", "rm",
     "mkcode", "tcc", "cc", "free", "netlog", "net", "ping", "loopback", "dns", "arp", "route", "tcpdump", "nicregs", "fetch", "serve", "dhcp",     "history", "top", "cpuinfo", "sleep", "spin", "reboot","shutdown", "clear", "music", "dump", "bt", "backtrace", "runtests", "heapcheck", "stackcheck", "ftrace", "sym", "lockdep", NULL
 };
 
 /**
+ * @brief Build the prompt text from the recorded working directory.
+ *
+ * Called before every prompt, so the prompt always matches the directory
+ * the filesystem calls are actually resolving against.
+ */
+static void build_prompt(void) {
+    const char *cwd = (shell_cwd[0] != '\0') ? shell_cwd : "/";
+    const char *shown = cwd;
+    const char *ellipsis = "";
+    size_t len = strlen(cwd);
+
+    if (len > PROMPT_PATH_MAX) {
+        shown = cwd + (len - PROMPT_PATH_MAX);
+        /* The cut can land inside a component name; advance to the next
+         * separator so the tail still reads as a path.  A single name
+         * longer than the budget has no separator to snap to. */
+        const char *slash = strchr(shown, '/');
+        if (slash && slash[1] != '\0') shown = slash;
+        ellipsis = "...";
+    }
+    snprintf(shell_prompt, sizeof(shell_prompt), "JexOS:%s%s$ ",
+             ellipsis, shown);
+    shell_prompt_len = (int)strlen(shell_prompt);
+}
+
+/**
  * @brief Calculate the current prompt length.
  */
-int get_prompt_len() { return PROMPT_LEN; } /* "JexOS:~$ " */
+int get_prompt_len() {
+    if (shell_prompt_len == 0) build_prompt();
+    return shell_prompt_len;
+}
 
 /**
  * @brief Redraw the current shell line.
@@ -147,8 +183,9 @@ void shell_refresh_line() {
  * @brief Display the shell prompt.
  */
 void print_prompt() {
+    build_prompt();
     terminal_setcolor(VGA_COLOR_LIGHT_CYAN);
-    terminal_writestring("JexOS:~$ ");
+    terminal_writestring(shell_prompt);
     terminal_setcolor(VGA_COLOR_LIGHT_GRAY);
 }
 
@@ -244,7 +281,7 @@ void shell_autocomplete() {
         terminal_writestring("\n");
         print_prompt();
         terminal_writestring(shell_buffer);
-        update_cursor(PROMPT_LEN + cursor_pos, terminal_row);
+        update_cursor(get_prompt_len() + cursor_pos, terminal_row);
     }
 }
 
@@ -963,6 +1000,8 @@ void help_command() {
     more_prompt(&hlp_line);
     terminal_writestring("  cd <dir>  - Change directory\n");
     more_prompt(&hlp_line);
+    terminal_writestring("  pwd       - Print working directory\n");
+    more_prompt(&hlp_line);
     terminal_writestring("  touch <f> - Create file\n");
     more_prompt(&hlp_line);
     terminal_writestring("  mkdir <d> - Create directory\n");
@@ -1400,40 +1439,67 @@ void execute_command() {
     if (strcmp(shell_buffer, "help") == 0) help_command();
     else if (strcmp(shell_buffer, "clear") == 0) { terminal_initialize(); print_logo(); }
     else if (strcmp(shell_buffer, "ls") == 0) do_ls("");
+    else if (strcmp(shell_buffer, "pwd") == 0) {
+        terminal_writestring(shell_cwd[0] ? shell_cwd : "/");
+        terminal_writestring("\n");
+    }
     else if (strncmp(shell_buffer, "ls ", 3) == 0) do_ls(shell_buffer + 3);
-    else if (strcmp(shell_buffer, "cd") == 0) { cwd_inode = 1; strcpy(shell_cwd, "/"); }
-    else if (strncmp(shell_buffer, "cd ", 3) == 0) {
-        char* path = shell_buffer + 3; while(*path == ' ') path++;
-        if (strcmp(path, "..") == 0) {
+    else if (strcmp(shell_buffer, "cd") == 0
+             || strncmp(shell_buffer, "cd ", 3) == 0) {
+        /* "cd" with no argument means root, not "the directory I am in":
+         * an empty argument used to resolve through jexfs_open("") to the
+         * current inode and then append a '/', leaving the recorded path a
+         * level deeper than the one the fs calls resolve against. */
+        char *path = (shell_buffer[2] == '\0') ? shell_buffer + 2
+                                               : shell_buffer + 3;
+        while (*path == ' ') path++;
+
+        /* A trailing slash is a directory marker, not a name byte, so it
+         * must not reach shell_cwd either ("cd banana/" records /banana). */
+        size_t trim_len = strlen(path);
+        while (trim_len > 1 && path[trim_len - 1] == '/')
+            path[--trim_len] = '\0';
+
+        if (*path == '\0' || strcmp(path, "/") == 0) {
+            cwd_inode = 1;
+            strcpy(shell_cwd, "/");
+        } else if (strcmp(path, ".") == 0) {
+            /* Nothing to resolve; appending "/." would desync the prompt. */
+        } else if (strcmp(path, "..") == 0) {
             int inode = jexfs_open("..");
-            if (inode >= 0) {
-                cwd_inode = inode;
-                if (strcmp(shell_cwd, "/") != 0) {
-                    char* last = strrchr(shell_cwd, '/');
-                    if (last == shell_cwd) strcpy(shell_cwd, "/"); else *last = '\0';
-                }
+            if (inode < 0) {
+                terminal_writestring("Directory not found.\n");
+            } else {
+                cwd_inode = (uint32_t)inode;
+                char *last = strrchr(shell_cwd, '/');
+                if (!last || last == shell_cwd) strcpy(shell_cwd, "/");
+                else *last = '\0';
             }
         } else {
             int inode = jexfs_open(path);
-            if (inode >= 0) {
-                struct jex_inode ci; jexfs_read_inode(inode, &ci);
-                if (ci.mode == 2) {
-                    cwd_inode = inode;
+            if (inode < 0) {
+                terminal_writestring("Directory not found.\n");
+            } else {
+                struct jex_inode ci;
+                jexfs_read_inode((uint32_t)inode, &ci);
+                /* mode carries the type in its low bits and the permission
+                 * bits above them, so compare through the mask. */
+                if ((ci.mode & JEXFS_TYPE_MASK) != JEXFS_TYPE_DIR) {
+                    terminal_writestring("Not a directory.\n");
+                } else {
+                    cwd_inode = (uint32_t)inode;
                     if (path[0] == '/') {
                         strncpy(shell_cwd, path, sizeof(shell_cwd) - 1);
                         shell_cwd[sizeof(shell_cwd) - 1] = '\0';
-                    } else {
-                        size_t cur_len = strlen(shell_cwd);
-                        size_t path_len = strlen(path);
-                        /* Guard: only append if path + '/' + null fits */
-                        if (cur_len + 1 + path_len < sizeof(shell_cwd)) {
-                            if (strcmp(shell_cwd, "/") != 0)
-                                strcat(shell_cwd, "/");
-                            strcat(shell_cwd, path);
-                        }
+                    } else if (strcmp(shell_cwd, "/") == 0) {
+                        snprintf(shell_cwd, sizeof(shell_cwd), "/%s", path);
+                    } else if (strlen(shell_cwd) + 1 + strlen(path)
+                               < sizeof(shell_cwd)) {
+                        strcat(shell_cwd, "/");
+                        strcat(shell_cwd, path);
                     }
-                } else terminal_writestring("Not a directory.\n");
-            } else terminal_writestring("Directory not found.\n");
+                }
+            }
         }
     }
     else if (strncmp(shell_buffer, "touch ", 6) == 0) fs_create(shell_buffer + 6);
