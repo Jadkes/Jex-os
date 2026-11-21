@@ -33,6 +33,10 @@ docs/*
 # Tool config
 .sisyphus/
 
+# Python bytecode from host-side verification tools
+__pycache__/
+*.pyc
+
 # Editor swap
 *.swp
 *.swo

@@ -646,9 +646,23 @@ run-gfx:
 # self-test marker, asks the QEMU monitor for a PPM, then verifies the
 # expected colors on the host.
 gfx-shot:
-	$(Q)$(MAKE) FLAVOR=gfx iso
-	$(Q)tools/gfx-shot.sh jexos-gfx.iso $(BUILD)/gfx-serial.log \
+	$(Q)$(MAKE) FLAVOR=gfx-test iso
+	$(Q)tools/gfx-shot.sh jexos-gfx-test.iso $(BUILD)/gfx-serial.log \
 		$(BUILD)/gfx.ppm $(BUILD)/gfx-monitor.sock
+
+# Headless framebuffer-console check.  The gfx shell flavor clears the
+# selftest bars and draws text; verify that through a screendump so the
+# console cannot regress silently.  Uses the module-free ISO + disk layout
+# so the shell starts in about a second.
+test-gfx-console:
+	$(Q)rm -f $(BUILD)/run-jexos-gfx-console.iso $(BUILD)/gfx-console.img
+	$(Q)$(MAKE) FLAVOR=gfx GRUB_TIMEOUT=0 ISO=jexos-gfx-console.iso \
+		$(BUILD)/run-jexos-gfx-console.iso $(BUILD)/run-jexos-gfx.img
+	$(Q)cp $(BUILD)/run-jexos-gfx.img $(BUILD)/gfx-console.img
+	$(Q)tools/gfx-console-shot.sh $(BUILD)/run-jexos-gfx-console.iso \
+		$(BUILD)/gfx-console.img $(BUILD)/gfx-console-serial.log \
+		$(BUILD)/gfx-console.ppm $(BUILD)/gfx-console-monitor.sock \
+		$(BUILD)/gfx-console-help.ppm
 
 debug:
 	$(Q)$(MAKE) FLAVOR=debug all
