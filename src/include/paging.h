@@ -28,6 +28,10 @@
  *
  * @{
  */
+#define PAGE_PRESENT          0x1u             /* PTE/PDE present bit                */
+#define PAGE_RW               0x2u             /* PTE/PDE read/write bit             */
+#define PAGE_USER             0x4u             /* PTE/PDE user-accessible bit        */
+
 #define RECURSIVE_PDE_IDX     1022
 #define RECURSIVE_PDE_BASE    0xFF800000u      /* RECURSIVE_PDE_IDX << 22            */
 #define RECURSIVE_PDE_SELF    0xFFBFE000u      /* PD self: base + 1022*0x1000        */
