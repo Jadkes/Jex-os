@@ -124,6 +124,29 @@ ISO       = jexos-boottime.iso
 DELIVERY  = jexosg-boottime.img
 OBJ_DIR   = $(BUILD)/obj-boottime
 endif
+ifeq ($(FLAVOR),gfx)
+# Linear-framebuffer build.  The regular kernel keeps VGA text; only this
+# flavor sets the Multiboot VIDEO flag and gets a VBE mode from GRUB.
+CFLAGS   += -DJEXOS_GFX
+ASFLAGS  += --defsym JEXOS_GFX=1
+KERNEL    = jexos-gfx.bin
+IMG       = jexos-gfx.img
+ISO       = jexos-gfx.iso
+DELIVERY  = jexosg-gfx.img
+BOOT_IMG  = $(BUILD)/jexos-gfx.boot.img
+OBJ_DIR   = $(BUILD)/obj-gfx
+endif
+ifeq ($(FLAVOR),gfx-test)
+# Same graphics path, but exits QEMU after the framebuffer self-test instead
+# of starting the shell.  No rootfs image is needed for this flavor.
+CFLAGS   += -DJEXOS_GFX -DJEXOS_GFX_TEST
+ASFLAGS  += --defsym JEXOS_GFX=1
+KERNEL    = jexos-gfx-test.bin
+ISO       = jexos-gfx-test.iso
+DELIVERY  = jexosg-gfx-test.img
+BOOT_IMG  = $(BUILD)/jexos-gfx-test.boot.img
+OBJ_DIR   = $(BUILD)/obj-gfx-test
+endif
 BOOTSECT  = $(BUILD)/bootsect.bin
 LOADER    = $(BUILD)/loader.bin
 LOADER_ELF = $(BUILD)/loader.elf
@@ -590,6 +613,43 @@ run-test:
 	elif [ $$status -eq 7 ]; then echo "  SELFTEST FAIL (see log above)"; exit 1; \
 	else echo "  SELFTEST HANG/CRASH (exit $$status, see log above)"; exit 1; fi
 
+# Minimal ISO for the graphics self-test: no rootfs module, because the
+# gfx-test flavor exits before the filesystem is mounted.
+GFX_TEST_ISO = $(BUILD)/gfx-test.iso
+$(GFX_TEST_ISO): $(KERNEL)
+	$(call iso_tree,$@,$(BUILD)/iso-gfx-test,0)
+	$(Q)grub2-mkrescue -o $@ $(BUILD)/iso-gfx-test
+
+test-gfx:
+	$(Q)$(MAKE) FLAVOR=gfx-test $(GFX_TEST_ISO)
+	$(Q)timeout $(SELFTEST_TIMEOUT) $(QEMU) -cdrom $(GFX_TEST_ISO) \
+		-display none -serial stdio -no-reboot \
+		-device isa-debug-exit,iobase=0xf4 </dev/null ; \
+	status=$$?; \
+	if [ $$status -eq 33 ]; then echo "  GFX SELFTEST PASS"; \
+	elif [ $$status -eq 7 ]; then echo "  GFX SELFTEST FAIL (see log above)"; exit 1; \
+	else echo "  GFX SELFTEST HANG/CRASH (exit $$status, see log above)"; exit 1; fi
+
+# Visual graphics boot: this one does open a QEMU window on purpose.
+# Use the module-free ISO plus a rootfs disk like the normal run target.
+# Embedding the 64 MB rootfs module in the CD image makes GRUB spend
+# several seconds reading it; keeping it on -hda avoids that.  The menu
+# has a single entry, so there is no reason to wait for it here.
+run-gfx:
+	$(Q)rm -f $(BUILD)/run-jexos-gfx.iso
+	$(Q)$(MAKE) FLAVOR=gfx GRUB_TIMEOUT=0 \
+		$(BUILD)/run-jexos-gfx.iso $(BUILD)/run-jexos-gfx.img
+	$(Q)$(QEMU) -cdrom $(BUILD)/run-jexos-gfx.iso \
+		-hda $(BUILD)/run-jexos-gfx.img -display gtk $(QEMU_OPTS)
+
+# Headless framebuffer capture.  Boots the gfx kernel, waits for the
+# self-test marker, asks the QEMU monitor for a PPM, then verifies the
+# expected colors on the host.
+gfx-shot:
+	$(Q)$(MAKE) FLAVOR=gfx iso
+	$(Q)tools/gfx-shot.sh jexos-gfx.iso $(BUILD)/gfx-serial.log \
+		$(BUILD)/gfx.ppm $(BUILD)/gfx-monitor.sock
+
 debug:
 	$(Q)$(MAKE) FLAVOR=debug all
 
@@ -675,6 +735,6 @@ help:
 
 -include $(DEPS)
 
-.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
+.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx run-gfx gfx-shot check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
 
 FORCE:

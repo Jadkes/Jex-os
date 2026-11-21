@@ -10,9 +10,26 @@
 /* Multiboot header constants */
 .set ALIGN,    1<<0             /* align loaded modules on page boundaries */
 .set MEMINFO,  1<<1             /* provide memory map */
-.set FLAGS,    ALIGN | MEMINFO  /* this is the Multiboot 'flag' field */
+
+/*
+ * Graphics is a build-time choice: the normal kernel keeps the VGA text
+ * console and never asks GRUB to switch modes.  The gfx flavor defines
+ * JEXOS_GFX (see Makefile) and opts into a linear framebuffer.
+ */
+.ifdef JEXOS_GFX
+.set VIDEO,    1<<2
+.else
+.set VIDEO,    0
+.endif
+.set FLAGS,    ALIGN | MEMINFO | VIDEO
 .set MAGIC,    0x1BADB002       /* 'magic' number lets bootloader find the header */
 .set CHECKSUM, -(MAGIC + FLAGS) /* checksum of above, to prove we are multiboot */
+
+/* VBE framebuffer request: mode_type 0 = linear graphics mode. */
+.set VBE_MODE_TYPE, 0
+.set VBE_WIDTH,     640
+.set VBE_HEIGHT,    480
+.set VBE_DEPTH,     32
 
 /* Declare a multiboot header that marks the program as a kernel */
 .section .multiboot
@@ -20,6 +37,14 @@
 .long MAGIC
 .long FLAGS
 .long CHECKSUM
+.ifdef JEXOS_GFX
+/* AOUT kludge fields: fixed offsets, ignored because bit 16 is clear. */
+.long 0, 0, 0, 0, 0
+.long VBE_MODE_TYPE
+.long VBE_WIDTH
+.long VBE_HEIGHT
+.long VBE_DEPTH
+.endif
 
 /* Allocate the initial stack for the kernel */
 .section .bss

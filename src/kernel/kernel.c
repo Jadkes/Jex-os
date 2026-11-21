@@ -48,6 +48,9 @@
 #include "smp.h"
 #include "apic.h"
 #include "boottime.h"
+#ifdef JEXOS_GFX
+#include "gfx.h"
+#endif
 
 // Kernel stack for user mode transitions
 uint32_t kernel_stack_top;
@@ -155,6 +158,28 @@ void kernel_main(uint32_t magic, multiboot_info_t* mboot_info) {
      *   early_initcalls:  CPU setup, interrupt controllers, memory management
      *   device_initcalls: drivers, filesystems, higher-level subsystems */
     initcalls_run();
+
+#ifdef JEXOS_GFX
+    /* Paging is live after the early initcalls, so the LFB can be mapped. */
+    if (gfx_init() < 0) {
+        pr_err("graphics init failed\n");
+#ifdef JEXOS_GFX_TEST
+        outb(0xf4, 3);
+        for (;;)
+            __asm__ volatile("hlt");
+#endif
+    } else {
+        int gfx_failures = gfx_selftest();
+        if (gfx_failures)
+            pr_err("graphics selftest failed: %d pixel(s)\n", gfx_failures);
+#ifdef JEXOS_GFX_TEST
+        /* Same isa-debug-exit protocol as the normal selftest flavor. */
+        outb(0xf4, gfx_failures ? 3 : 0x10);
+        for (;;)
+            __asm__ volatile("hlt");
+#endif
+    }
+#endif
 
     lockdep_init();
 
