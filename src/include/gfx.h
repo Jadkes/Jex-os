@@ -11,6 +11,7 @@
 #define GFX_H
 
 #include <stdint.h>
+#include "multiboot.h"
 
 typedef struct gfx_info {
     volatile uint32_t* lfb;   /**< Mapped linear framebuffer. */
@@ -25,6 +26,11 @@ typedef struct gfx_info {
 
 /* Validate the bootloader mode, map the LFB, and prepare the primitives. */
 int gfx_init(void);
+
+/* Runtime-switch helpers: validate a fresh VBE block, map it, or unmap it. */
+int gfx_validate_mode(const vbe_mode_info_t* mode);
+int gfx_init_from_mode(const vbe_mode_info_t* mode);
+int gfx_unmap(void);
 
 /* Draw a test pattern and read it back; returns the number of failures. */
 int gfx_selftest(void);

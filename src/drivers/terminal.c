@@ -246,6 +246,10 @@ void terminal_initialize(void) {
         gfx_console_init();
         return;
     }
+    /* Runtime mode-leave unmaps the LFB before reinitialising the terminal. */
+    gfb_active = 0;
+    gfb_cursor_x = -1;
+    gfb_cursor_y = -1;
 #endif
 	terminal_buffer = (uint16_t*) VGA_MEMORY_ADDR;
 	for (size_t y = 0; y < VGA_HEIGHT; y++) {

@@ -147,6 +147,18 @@ DELIVERY  = jexosg-gfx-test.img
 BOOT_IMG  = $(BUILD)/jexos-gfx-test.boot.img
 OBJ_DIR   = $(BUILD)/obj-gfx-test
 endif
+ifeq ($(FLAVOR),gfx-runtime)
+# Runtime VBE switch spike.  JEXOS_GFX enables the framebuffer console in C,
+# but ASFLAGS deliberately omit JEXOS_GFX so boot.s keeps the multiboot video
+# flag clear: this flavor starts in normal VGA text mode.
+CFLAGS   += -DJEXOS_GFX -DJEXOS_GFX_RUNTIME
+KERNEL    = jexos-gfx-runtime.bin
+IMG       = jexos-gfx-runtime.img
+ISO       = jexos-gfx-runtime.iso
+DELIVERY  = jexosg-gfx-runtime.img
+BOOT_IMG  = $(BUILD)/jexos-gfx-runtime.boot.img
+OBJ_DIR   = $(BUILD)/obj-gfx-runtime
+endif
 BOOTSECT  = $(BUILD)/bootsect.bin
 LOADER    = $(BUILD)/loader.bin
 LOADER_ELF = $(BUILD)/loader.elf
@@ -664,6 +676,18 @@ test-gfx-console:
 		$(BUILD)/gfx-console.ppm $(BUILD)/gfx-console-monitor.sock \
 		$(BUILD)/gfx-console-help.ppm
 
+# Headless runtime VBE round trip: boot in VGA text, switch to the LFB,
+# draw the selftest bars, switch back, and verify all three screendumps.
+test-gfx-runtime:
+	$(Q)rm -f $(BUILD)/run-jexos-gfx-runtime.iso $(BUILD)/gfx-runtime.img
+	$(Q)$(MAKE) FLAVOR=gfx-runtime GRUB_TIMEOUT=0 \
+		$(BUILD)/run-jexos-gfx-runtime.iso $(BUILD)/run-jexos-gfx-runtime.img
+	$(Q)cp $(BUILD)/run-jexos-gfx-runtime.img $(BUILD)/gfx-runtime.img
+	$(Q)tools/gfx-runtime-shot.sh $(BUILD)/run-jexos-gfx-runtime.iso \
+		$(BUILD)/gfx-runtime.img $(BUILD)/gfx-runtime-serial.log \
+		$(BUILD)/gfx-runtime-monitor.sock $(BUILD)/gfx-runtime-before.ppm \
+		$(BUILD)/gfx-runtime-active.ppm $(BUILD)/gfx-runtime-restored.ppm
+
 debug:
 	$(Q)$(MAKE) FLAVOR=debug all
 
@@ -749,6 +773,6 @@ help:
 
 -include $(DEPS)
 
-.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx run-gfx gfx-shot check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
+.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx test-gfx-runtime run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
 
 FORCE:

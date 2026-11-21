@@ -51,6 +51,9 @@
 #ifdef JEXOS_GFX
 #include "gfx.h"
 #endif
+#ifdef JEXOS_GFX_RUNTIME
+#include "gfx_mode.h"
+#endif
 
 // Kernel stack for user mode transitions
 uint32_t kernel_stack_top;
@@ -160,7 +163,9 @@ void kernel_main(uint32_t magic, multiboot_info_t* mboot_info) {
     initcalls_run();
 
 #ifdef JEXOS_GFX
-    /* Paging is live after the early initcalls, so the LFB can be mapped. */
+#ifndef JEXOS_GFX_RUNTIME
+    /* Paging is live after the early initcalls, so the LFB can be mapped.
+     * The runtime flavor has no boot-time VBE block; it switches later. */
     if (gfx_init() < 0) {
         pr_err("graphics init failed\n");
 #ifdef JEXOS_GFX_TEST
@@ -181,6 +186,7 @@ void kernel_main(uint32_t magic, multiboot_info_t* mboot_info) {
         /* The test flavor exits above, so only the shell flavor sees this. */
         gfx_console_init();
     }
+#endif /* JEXOS_GFX_RUNTIME */
 #endif
 
     lockdep_init();
@@ -265,6 +271,13 @@ void kernel_main(uint32_t magic, multiboot_info_t* mboot_info) {
         for (;;)
             __asm__ volatile("hlt");
     }
+#endif
+
+#ifdef JEXOS_GFX_RUNTIME
+    /* Test-only phase-2 round trip.  Errors stay on serial; the text shell
+     * still starts so a failed VBE switch cannot strand the machine. */
+    if (gfx_runtime_selftest() < 0)
+        pr_err("runtime graphics round trip failed\n");
 #endif
 
     pr_info("Starting Shell...\n");
