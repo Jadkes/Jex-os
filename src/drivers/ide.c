@@ -195,9 +195,12 @@ void ide_init() {
  * @return 0 on success, -EIO on error or timeout.
  */
 static int ide_read_sector_raw(uint32_t lba, uint8_t* buffer) {
+    int ret;
+
     if (!ide_present)
         return -ENODEV;
-    ide_wait_busy();
+    if ((ret = ide_wait_busy()) < 0)
+        return ret;
 
     outb(IDE_DRIVE_SEL, 0xE0 | ((lba >> 24) & 0x0F));
     outb(IDE_SECTOR_CNT, 1);
@@ -206,12 +209,14 @@ static int ide_read_sector_raw(uint32_t lba, uint8_t* buffer) {
     outb(IDE_LBA_HI, (uint8_t)(lba >> 16));
     outb(IDE_COMMAND, IDE_CMD_READ);
 
-    ide_wait_busy();
+    if ((ret = ide_wait_busy()) < 0)
+        return ret;
     if (inb(IDE_STATUS) & (IDE_STATUS_ERR | IDE_STATUS_DF)) {
         pr_err("Read error!\n");
         return -EIO;
     }
-    ide_wait_drq();
+    if ((ret = ide_wait_drq()) < 0)
+        return ret;
 
     /* Read 256 words (512 bytes) from the data port */
     insw(IDE_DATA, buffer, 256);
@@ -226,9 +231,12 @@ static int ide_read_sector_raw(uint32_t lba, uint8_t* buffer) {
  * @return 0 on success, -EIO on error or timeout.
  */
 static int ide_write_sector_raw(uint32_t lba, const uint8_t* buffer) {
+    int ret;
+
     if (!ide_present)
         return -ENODEV;
-    ide_wait_busy();
+    if ((ret = ide_wait_busy()) < 0)
+        return ret;
 
     outb(IDE_DRIVE_SEL, 0xE0 | ((lba >> 24) & 0x0F));
     outb(IDE_SECTOR_CNT, 1);
@@ -237,19 +245,22 @@ static int ide_write_sector_raw(uint32_t lba, const uint8_t* buffer) {
     outb(IDE_LBA_HI, (uint8_t)(lba >> 16));
     outb(IDE_COMMAND, IDE_CMD_WRITE);
 
-    ide_wait_busy();
+    if ((ret = ide_wait_busy()) < 0)
+        return ret;
     if (inb(IDE_STATUS) & (IDE_STATUS_ERR | IDE_STATUS_DF)) {
         pr_err("Write error!\n");
         return -EIO;
     }
-    ide_wait_drq();
+    if ((ret = ide_wait_drq()) < 0)
+        return ret;
 
     /* Send 256 words (512 bytes) to the data port */
     outsw(IDE_DATA, buffer, 256);
 
     /* Send CACHE FLUSH command to ensure data is written to media */
     outb(IDE_COMMAND, 0xE7);
-    ide_wait_busy();
+    if ((ret = ide_wait_busy()) < 0)
+        return ret;
 
     return 0;
 }
@@ -262,6 +273,7 @@ static int ide_write_sector_raw(uint32_t lba, const uint8_t* buffer) {
  */
 int ide_identify(uint32_t* sector_count) {
     uint16_t id[256];
+    int ret;
 
     if (!ide_present)
         return -ENODEV;
@@ -274,7 +286,8 @@ int ide_identify(uint32_t* sector_count) {
     if (ide_bus_dead(inb(IDE_STATUS)))
         return -ENODEV;
 
-    ide_wait_busy();
+    if ((ret = ide_wait_busy()) < 0)
+        return ret;
 
     /* IDENTIFY DEVICE with a zeroed block register set */
     outb(IDE_SECTOR_CNT, 0);
@@ -283,11 +296,13 @@ int ide_identify(uint32_t* sector_count) {
     outb(IDE_LBA_HI, 0);
     outb(IDE_COMMAND, IDE_CMD_IDENTIFY);
 
-    ide_wait_busy();
+    if ((ret = ide_wait_busy()) < 0)
+        return ret;
     if (inb(IDE_STATUS) & (IDE_STATUS_ERR | IDE_STATUS_DF))
         return -EIO;
 
-    ide_wait_drq();
+    if ((ret = ide_wait_drq()) < 0)
+        return ret;
     insw(IDE_DATA, id, 256);
 
     /* Words 60-61: total user-addressable sectors (LBA28) */
