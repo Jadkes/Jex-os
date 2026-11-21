@@ -17,10 +17,11 @@ before=${5:?missing before ppm}
 active=${6:?missing active ppm}
 restored=${7:?missing restored ppm}
 qemu=${QEMU:-qemu-system-i386}
+smp=${SMP_CPUS:-1}
 
 rm -f "$serial" "$sock" "$before" "$active" "$restored"
 
-"$qemu" -cdrom "$iso" -hda "$disk" -display none -no-reboot -smp 1 \
+"$qemu" -cdrom "$iso" -hda "$disk" -display none -no-reboot -smp "$smp" \
     -serial "file:$serial" \
     -monitor "unix:$sock,server,nowait" &
 

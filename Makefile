@@ -683,10 +683,16 @@ test-gfx-runtime:
 	$(Q)$(MAKE) FLAVOR=gfx-runtime GRUB_TIMEOUT=0 \
 		$(BUILD)/run-jexos-gfx-runtime.iso $(BUILD)/run-jexos-gfx-runtime.img
 	$(Q)cp $(BUILD)/run-jexos-gfx-runtime.img $(BUILD)/gfx-runtime.img
-	$(Q)tools/gfx-runtime-shot.sh $(BUILD)/run-jexos-gfx-runtime.iso \
+	$(Q)SMP_CPUS=$(or $(GFXRT_SMP),1) tools/gfx-runtime-shot.sh \
+		$(BUILD)/run-jexos-gfx-runtime.iso \
 		$(BUILD)/gfx-runtime.img $(BUILD)/gfx-runtime-serial.log \
 		$(BUILD)/gfx-runtime-monitor.sock $(BUILD)/gfx-runtime-before.ppm \
 		$(BUILD)/gfx-runtime-active.ppm $(BUILD)/gfx-runtime-restored.ppm
+
+# Same round trip with two CPUs, to exercise AP quiescing around the
+# real-mode VBE thunk.  Needs a QEMU whose ACPI tables expose the APs.
+test-gfx-runtime-smp: GFXRT_SMP = 2
+test-gfx-runtime-smp: test-gfx-runtime
 
 debug:
 	$(Q)$(MAKE) FLAVOR=debug all
@@ -773,6 +779,6 @@ help:
 
 -include $(DEPS)
 
-.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx test-gfx-runtime run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
+.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx test-gfx-runtime test-gfx-runtime-smp run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
 
 FORCE:

@@ -21,7 +21,7 @@ criteria for later phases. The phase table itself lives in `TODO.md` under
 | Screen model | **Runtime VBE switch**: text shell calls BIOS to enter 640x480x32 on app launch, back to text on exit | Authentic DOS behaviour; the normal boot never requests a graphics mode |
 | Library scope | **Core primitives + input events + widgets** | Enough to build several real apps; each app does not reinvent buttons and menus |
 | Default boot | Text shell stays the default; graphics is entered per-app | Matches the DOS model; no silent switch of `make run` |
-| Phase 2 order | Prove the BIOS/LFB/text round trip on one CPU first, then add AP quiescing | Keeps the first spike small; `gfx_mode_enter()` refuses `cpu_count > 1` until AP parking exists |
+| Phase 2 order | Prove the BIOS/LFB/text round trip on one CPU first, then add AP quiescing | Keeps the first spike small; the multi-CPU switch reuses the same thunk with APs parked around each BIOS call |
 | Phase 2 trigger | Automatic selftest markers, not a user-visible shell command | Phase 5 owns the real launch path; the spike stays a test-only contract |
 
 Explicit non-goals: full DE, window manager, splash screen, saving app data
@@ -34,7 +34,7 @@ decision.
 |---|---|---|---|
 | 0 | VBE request isolation, LFB mapping, primitives, pixel readback + screendump | `test-gfx` / `gfx-shot` green; normal boot unchanged; boot-to-shell < 1 s | done |
 | 1 | Framebuffer text console: 8x16 font, scrolling, software cursor | `help` / `free` readable in GTK; `run-test` green | done |
-| 2 | **Runtime VBE mode switch spike**: text → LFB → text round trip on the BSP | Headless screendump proves both modes; failed switch leaves text shell alive; AP quiescing lands after the single-CPU proof | done (single CPU) |
+| 2 | **Runtime VBE mode switch spike**: text → LFB → text round trip on the BSP | Headless screendump proves both modes; failed switch leaves text shell alive; APs parked around each BIOS call | done (1 and 2 CPUs) |
 | 3 | PS/2 mouse driver + input event queue | Pointer follows QEMU mouse, events reported on serial, clipped to screen | planned |
 | 4 | `libgfx`: core primitives, text, blit, offscreen buffer, then widgets | Documented API; headless tests; two apps share the widget set | planned |
 | 5 | App registry + first built-in apps, launched by name from the shell | Typing `paint` enters graphics and exit returns to the text shell with the prompt intact | planned |
@@ -167,6 +167,7 @@ New checks to add with their phases:
   switches modes from an automatic selftest, screendumps, verifies text
   before and the known pattern during LFB, then verifies text again. An
   invalid-mode query exercises the failure path without leaving text.
+  `make test-gfx-runtime-smp` repeats it with two CPUs to cover AP parking.
 - Phase 3: QEMU `mouse_move` injection, verify the pointer pixels moved and
   coordinates appeared on serial.
 - Phase 4: host-side tests for clipping/geometry plus a screendump of a
@@ -264,28 +265,33 @@ Implementation order:
 1. Refactor `gfx_init()` so a freshly read `vbe_mode_info_t` can be validated
    and mapped without multiboot info, and add an unmap path for leaving LFB.
 2. Add the low-memory thunk and a C wrapper for `4F01h` / `4F02h`.
-3. Add `gfx_mode_enter()` / `gfx_mode_leave()`. The first cut refuses to run
-   when `cpu_count > 1`; this is safe, not a silent fallback.
+3. Add `gfx_mode_enter()` / `gfx_mode_leave()`.
 4. Add a `gfx-runtime` flavor whose selftest performs text → LFB → text and
    prints markers for headless screendumps.
-5. Only after that passes, add `smp_quiesce()` / `smp_resume()` with a dedicated
-   IPI and per-CPU LAPIC timer save/restore, then rerun with 4 CPUs.
+5. Add `smp_quiesce()` / `smp_resume()` with a dedicated IPI and per-CPU LAPIC
+   timer save/restore, then rerun with more than one CPU.
 
 Risks to prove in the spike: low-memory conflicts, BIOS availability (QEMU
 supports VBE 0x4142; real hardware may differ), and paging restore
 correctness. No app, library or widget code is written until this round
 trip is proven.
 
-**Result (single-CPU spike):** the thunk lives at physical `0x9000`; its
-register block is at `0x9400` and the 256-byte mode-info buffer at `0x9500`.
-`4F01h` uses the bare mode `0x0142`; bit 14 is added only for the `4F02h`
-set-mode call (`0x4142`). `make test-gfx-runtime` boots the `gfx-runtime`
-flavor in VGA text, waits for `GFXRT text-before`, switches to the LFB and
-checks `GFXRT gfx-active`, then checks `GFXRT text-restored` and
-`GFXRT fallback-ok` before `GFXRT PASS`. The host script fails fast on any
-`GFXRT FAIL` marker. `gfx_mode_enter()` still refuses `cpu_count > 1`; AP
-quiescing with `smp_quiesce()` / `smp_resume()` remains the next task before
-the four-CPU rerun.
+**Result:** the thunk lives at physical `0x9000`; its register block is at
+`0x9400` and the 256-byte mode-info buffer at `0x9500`. `4F01h` uses the bare
+mode `0x0142`; bit 14 is added only for the `4F02h` set-mode call (`0x4142`).
+`make test-gfx-runtime` boots the `gfx-runtime` flavor in VGA text, waits for
+`GFXRT text-before`, switches to the LFB and checks `GFXRT gfx-active`, then
+checks `GFXRT text-restored` and `GFXRT fallback-ok` before `GFXRT PASS`. The
+host script fails fast on any `GFXRT FAIL` marker.
+
+`vbe_bios_call()` parks every online AP with interrupts masked on the BSP
+before entering the thunk, and releases them afterwards. A dedicated IPI
+(vector 50) carries the park request; release is a shared-flag write that the
+parked APs poll. Each AP saves and masks its LAPIC LVT timer before
+acknowledging the park, and restores the exact value on release. This keeps
+AP task switches and IPIs away from the window where the BSP's IDTR points at
+the real-mode IVT and paging is torn down. `make test-gfx-runtime-smp` runs
+the same round trip with `-smp 2`; both CPU counts pass headlessly.
 
 ## Phase 3 — input
 
