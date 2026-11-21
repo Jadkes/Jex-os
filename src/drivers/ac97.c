@@ -2,11 +2,9 @@
  * @file ac97.c
  * @brief Intel AC'97 (82801AA) PCM audio output driver.
  *
- * Purpose: play real 16-bit stereo PCM.  The PC speaker can only toggle a
+ * play real 16-bit stereo PCM.  The PC speaker can only toggle a
  *          square wave, so sample playback (and therefore MP3) needs a
  *          codec with a DAC — this is that path.
- *
- * Design:
  *   - Two I/O BARs: BAR0 is the mixer (NAM), BAR1 the bus master (NABM).
  *     Registers are addressed by their AC'97 codec offset directly; QEMU
  *     models a direct-offset map, not the real chip's index/data pair.
@@ -27,7 +25,6 @@
  *     engine is kept fed ahead of the producer rather than restarted on
  *     every underrun: only a truly empty ring leaves it halted.
  *
- * Thread-safety:
  *   - ac97_write()  — task context, blocks on a full ring.
  *   - ac97_tick()   — IRQ context, same lock taken with IRQs off, so it
  *                     cannot deadlock against a preempted writer.

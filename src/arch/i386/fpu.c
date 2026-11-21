@@ -1,17 +1,17 @@
 /*
  * fpu.c - per-task x87/SSE state save and restore
  *
- * Purpose: give each task its own floating-point state.  Without this the
+ * give each task its own floating-point state.  Without this the
  * x87 unit and MXCSR are shared hardware: two tasks using float interleave
  * their registers and read each other's numbers, with no fault to notice.
  *
- * Design: eager FXSAVE/FXRSTOR at switch time (FNSAVE/FRSTOR on CPUs
+ * eager FXSAVE/FXRSTOR at switch time (FNSAVE/FRSTOR on CPUs
  * without CPUID.FXSR).  The alternative, lazy switching via CR0.TS and a
  * #NM handler, buys little here -- one 512-byte copy per switch at 100 Hz
  * -- and costs a trap path that has to answer what a kernel task does when
  * it faults on its own FPU inside an ISR.  See fpu.h for the full rationale.
  *
- * Thread-safety: save/restore are called from task_switch() with interrupts
+ * save/restore are called from task_switch() with interrupts
  * disabled, so no other context can touch the unit between the two calls.
  * Allocation and free happen in task-create/reap paths on one CPU.
  */

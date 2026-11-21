@@ -2,12 +2,11 @@
  * @file mp3.c
  * @brief MPEG-1 Layer III decoding into the AC'97 PCM path.
  *
- * Purpose: play compressed audio files.  Layer III is the interesting one
+ *          play compressed audio files.  Layer III is the interesting one
  *          — it is what ".mp3" means — and minimp3 (CC0, vendored at
  *          third_party/minimp3.h) decodes it in about 700 lines of real
  *          code instead of the ~25 k lines a fixed-point decoder needs.
  *
- * Design:
  *   - This is the only translation unit built with the x87 enabled.  The
  *     kernel proper is compiled with -mno-80387 so that an accidental
  *     float cannot silently corrupt a preempted task's registers; minimp3
@@ -25,7 +24,7 @@
  *     rather than played at the wrong pitch.  Resampling and VBR
  *     gapless metadata are deliberately out of scope for this cut.
  *
- * Thread-safety: task context only.  Playback takes a flag (not a held
+ *          task context only.  Playback takes a flag (not a held
  *          lock — the main loop blocks on the audio ring, and holding a
  *          spinlock across a sleep would stop the tick that drains it).
  *          A second caller gets -EBUSY.

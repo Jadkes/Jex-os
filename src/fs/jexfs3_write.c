@@ -2,11 +2,10 @@
  * @file jexfs3_write.c
  * @brief JexFS v3 writable path -- allocate, order data, journal metadata.
  *
- * Purpose: one implementation of the rules a durable file write must
+ * one implementation of the rules a durable file write must
  * follow.  The kernel, the crash simulator and host tooling all call this
  * file, so a change to allocation or write ordering cannot make them drift.
  *
- * Design:
  *   - New data always goes to freshly allocated blocks.  Blocks still
  *     referenced by the old inode are never overwritten, because a crash
  *     before the journal commit must leave the old file readable.
@@ -28,7 +27,7 @@
  *     entry becomes a free dirent (inode 0) instead of moving bytes, so
  *     unlink is a single-block edit.
  *
- * Thread-safety: no static buffers here, but jexfs3_journal.c keeps one.
+ * no static buffers here, but jexfs3_journal.c keeps one.
  * The kernel serialises calls with its filesystem lock; host tools are
  * single-threaded.
  */
