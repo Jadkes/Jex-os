@@ -24,10 +24,11 @@ vga_*.bin
 slowloris_test.*
 test_cmd.*
 
-# Generated docs (the v3 format spec is hand-written and tracked)
+# Generated docs (the format specs are hand-written and tracked)
 Doxyfile
 docs/*
 !docs/jexfs-v3.md
+!docs/gfx.md
 
 # Tool config
 .sisyphus/

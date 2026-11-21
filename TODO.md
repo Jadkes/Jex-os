@@ -103,6 +103,20 @@ verifier over all 255 resulting images, including a create in a hashed directory
 Flipping one byte in file data or an inode makes the host verifier fail.
 Format details are in `docs/jexfs-v3.md`.
 
+## 🖼 Graphics (flavor-gated)
+
+A 640x480x32 linear framebuffer path lives in a separate `gfx` build; the
+normal boot keeps the VGA text console. Design, build contract and
+verification commands are in `docs/gfx.md`.
+
+| Phase | Work | Exit criterion | Status |
+|---|---|---|---|
+| 0 | VBE request isolation, LFB mapping, primitives, pixel readback + screendump | `test-gfx` / `gfx-shot` green; normal boot unchanged; boot-to-shell < 1 s | [x] |
+| 1 | Framebuffer text console: 8x16 font, scrolling, software cursor, so the shell is usable in gfx mode | `help` / `free` readable in GTK window; `run-test` still green | [ ] |
+| 2 | PS/2 mouse driver + pointer drawing | Cursor tracks the QEMU mouse, coordinates reported on serial | [ ] |
+| 3 | Tiny paint app (mouse-driven canvas) | Draw / clear works in the gfx flavor | [ ] |
+| 4 | Decide whether gfx becomes the default boot | Explicit choice recorded in `docs/gfx.md`, no silent switch | [ ] |
+
 ## ✅ Completed Milestones
 
 ### Boot Performance — Disk-First Boot, IDE Fast-Fail, Measurement
@@ -391,7 +405,7 @@ disk. Verified: `make all`, `make check-v3` (0 failures), `make run-test`
 
 ### Deep End
 - [ ] **Grow TCC toward real C**: pointers and structs would let the OS compile non-toy programs of itself
-- [ ] **VESA/VBE Graphics**: 640x480 framebuffer, then a logo splash or tiny paint app
+- [x] **VESA/VBE Graphics**: 640x480 linear framebuffer, LFB mapping and primitives are done in phase 0; console, mouse and paint are tracked in the Graphics phase table above
 - [ ] **HPET / TSC-deadline Clockevent**: retire the PIT entirely, microsecond sleeps
 - [ ] **Stack Guard Pages & Canaries**: neither exists yet; overflow today smashes adjacent memory silently
 - [ ] **Screensaver**: starfield in text mode with block glyphs. Pure fun, zero risk
