@@ -30,14 +30,14 @@ int using_apic = 0;
 
 /* ── MMIO accessors ───────────────────────────────────── */
 
-static inline void lapic_write(uint32_t reg, uint32_t val)
+void lapic_write(uint32_t reg, uint32_t val)
 {
     *(volatile uint32_t*)(uintptr_t)(lapic_base + reg) = val;
     /* Read back to flush the APIC write buffer (APIC bus is slow). */
     (void)*(volatile uint32_t*)(uintptr_t)(lapic_base + reg);
 }
 
-static inline uint32_t lapic_read(uint32_t reg)
+uint32_t lapic_read(uint32_t reg)
 {
     return *(volatile uint32_t*)(uintptr_t)(lapic_base + reg);
 }

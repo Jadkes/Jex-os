@@ -24,7 +24,7 @@ extern void irq12(); extern void irq13(); extern void irq14(); extern void irq15
 /**
  * @brief Table of registered IRQ callback functions.
  */
-void* irq_routines[32] =   /* 16 PIC IRQs + extra vectors (LAPIC timer at 48) */
+void* irq_routines[32] =   /* 16 PIC IRQs + vectors 48-50 (LAPIC, TLB, quiesce) */
 {
     0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0
@@ -109,6 +109,15 @@ void init_irq()
     {
         extern void tlb_ipi_callback(registers_t* regs);
         register_interrupt_handler(17, tlb_ipi_callback);
+    }
+
+    /* AP quiesce IPI — vector 50; handler lives in arch/i386/smp.c.
+     * Slot 18 = vector 50 - IRQ_VECTOR_BASE. */
+    extern void irq_vec50();
+    idt_set_gate(50, (uint32_t)irq_vec50, 0x08, 0x8E);
+    {
+        extern void smp_quiesce_ipi_callback(registers_t* regs);
+        register_interrupt_handler(18, smp_quiesce_ipi_callback);
     }
 }
 

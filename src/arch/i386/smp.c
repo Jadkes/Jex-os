@@ -34,6 +34,8 @@
 #include "fpu.h"
 #include "timer.h"
 #include "kernel/printk.h"
+#include "isr.h"
+#include <jexos/errno.h>
 #include <string.h>
 
 /* ── Globals ──────────────────────────────────────────── */
@@ -125,6 +127,123 @@ void smp_timers_go(void)
         return;
     __asm__ volatile("" ::: "memory");
     lapic_timers_go = 1;
+}
+
+/* ── AP quiescing for BSP-only real-mode transitions ─── */
+
+/*
+ * The VBE thunk points the BSP's IDTR at the real-mode IVT and tears down
+ * paging while calling int 10h.  An IPI arriving in that window would be
+ * vectored through BIOS garbage, and a timer tick on an AP could switch
+ * tasks through page tables the BSP is transiently rebuilding.  Park every
+ * online AP in a masked-timer spin until the BSP is protected again.
+ *
+ * Release needs no second IPI: parked APs poll quiesce_cmd, which the BSP
+ * flips to RELEASE after the BIOS call.  Keeping IF clear in the park loop
+ * also means no nested IPI can disturb the spin.
+ */
+#define QUIESCE_IDLE     0u
+#define QUIESCE_REQUEST  1u
+#define QUIESCE_RELEASE  2u
+
+static volatile uint32_t quiesce_cmd = QUIESCE_IDLE;
+static volatile uint32_t quiesce_parked[NR_CPUS];
+static volatile uint32_t quiesce_resumed[NR_CPUS];
+static uint32_t quiesce_saved_lvt_timer[NR_CPUS];
+static int quiesce_targets[NR_CPUS];
+static int quiesce_target_count;
+
+/**
+ * Park one AP until the BSP finishes its real-mode transition.
+ *
+ * The LAPIC timer is saved and masked before the park acknowledgement so
+ * the BSP never sees a parked CPU that can still be preempted.  On release
+ * the exact LVT value is restored, preserving periodic mode and vector.
+ */
+void smp_quiesce_ipi_callback(registers_t* regs)
+{
+    (void)regs;
+    int me = cpu_id();
+
+    if (quiesce_cmd != QUIESCE_REQUEST)
+        return;
+
+    quiesce_saved_lvt_timer[me] = lapic_read(LAPIC_LVT_TIMER);
+    lapic_write(LAPIC_LVT_TIMER,
+                quiesce_saved_lvt_timer[me] | LAPIC_LVT_MASKED);
+
+    quiesce_parked[me] = 1;
+    __asm__ volatile("" ::: "memory");
+
+    /* IF is still clear from the asm stub; the shared flag wakes us. */
+    while (quiesce_cmd == QUIESCE_REQUEST)
+        __asm__ volatile("pause");
+
+    lapic_write(LAPIC_LVT_TIMER, quiesce_saved_lvt_timer[me]);
+    quiesce_resumed[me] = 1;
+    __asm__ volatile("" ::: "memory");
+}
+
+/**
+ * Park all online APs.  Caller must be the BSP and must keep interrupts
+ * masked until smp_resume() returns, otherwise a task switch could strand
+ * APs in the park loop while the real-mode transition is pending.  Every
+ * online AP must be interruptible; one spinning with IF=0 stalls the wait.
+ */
+int smp_quiesce(void)
+{
+    if (cpu_count < 2)
+        return 0;
+    if (cpu_id() != 0) {
+        pr_err("smp_quiesce: BSP only\n");
+        return -EINVAL;
+    }
+    if (quiesce_cmd != QUIESCE_IDLE) {
+        pr_err("smp_quiesce: nested quiesce\n");
+        return -EBUSY;
+    }
+
+    quiesce_target_count = 0;
+    for (int i = 1; i < cpu_count; i++) {
+        quiesce_parked[i] = 0;
+        quiesce_resumed[i] = 0;
+        if (cpus[i].online)
+            quiesce_targets[quiesce_target_count++] = i;
+    }
+    __asm__ volatile("" ::: "memory");
+
+    quiesce_cmd = QUIESCE_REQUEST;
+    __asm__ volatile("" ::: "memory");
+
+    for (int i = 0; i < quiesce_target_count; i++)
+        lapic_send_fixed_ipi((uint8_t)cpus[quiesce_targets[i]].lapic_id,
+                             SMP_QUIESCE_IPI_VECTOR);
+
+    for (int i = 0; i < quiesce_target_count; i++) {
+        while (!quiesce_parked[quiesce_targets[i]])
+            __asm__ volatile("pause");
+    }
+    return 0;
+}
+
+/**
+ * Release APs parked by smp_quiesce() and wait for their timers to return.
+ */
+void smp_resume(void)
+{
+    if (cpu_count < 2 || quiesce_cmd != QUIESCE_REQUEST)
+        return;
+
+    quiesce_cmd = QUIESCE_RELEASE;
+    __asm__ volatile("" ::: "memory");
+
+    for (int i = 0; i < quiesce_target_count; i++) {
+        while (!quiesce_resumed[quiesce_targets[i]])
+            __asm__ volatile("pause");
+    }
+
+    quiesce_cmd = QUIESCE_IDLE;
+    __asm__ volatile("" ::: "memory");
 }
 
 /* ── CPU ID ───────────────────────────────────────────── */

@@ -10,6 +10,7 @@
 #define pr_fmt(fmt) "[VBE] " fmt
 #include "kernel/printk.h"
 #include "vbe.h"
+#include "smp.h"
 #include <jexos/errno.h>
 #include <string.h>
 
@@ -48,9 +49,9 @@ extern void vbe_thunk_call(void);
 /**
  * Issue one BIOS call through the low-memory thunk.
  *
- * Interrupts stay masked across the mode switch.  The caller's IF state is
- * restored here so no timer or IPI can land while segments or CR0 are
- * transiently real mode.
+ * Interrupts stay masked across the mode switch and APs are parked, so no
+ * timer, task switch or IPI can land while segments or CR0 are transiently
+ * real mode.  The caller's IF state is restored on every exit path.
  */
 static int vbe_bios_call(uint32_t eax, uint32_t ebx, uint32_t ecx,
                          uint16_t* out_ax)
@@ -62,6 +63,7 @@ static int vbe_bios_call(uint32_t eax, uint32_t ebx, uint32_t ecx,
     vbe_thunk_ctx_t ctx;
     uint32_t flags;
     uint16_t status;
+    int ret;
 
     if (thunk_size > VBE_THUNK_PAGE_SIZE) {
         pr_err("thunk is %u bytes, exceeds one page\n",
@@ -77,6 +79,13 @@ static int vbe_bios_call(uint32_t eax, uint32_t ebx, uint32_t ecx,
     __asm__ volatile("pushfl; popl %0" : "=r"(flags));
     __asm__ volatile("cli" ::: "memory");
 
+    ret = smp_quiesce();
+    if (ret) {
+        if (flags & (1u << 9))
+            __asm__ volatile("sti" ::: "memory");
+        return ret;
+    }
+
     memcpy((void*)thunk, vbe_thunk_start, thunk_size);
     memset(&ctx, 0, sizeof(ctx));
     ctx.call_eax = eax;
@@ -90,6 +99,8 @@ static int vbe_bios_call(uint32_t eax, uint32_t ebx, uint32_t ecx,
 
     memcpy(&ctx, (const void*)low_ctx, sizeof(ctx));
     status = (uint16_t)ctx.call_eax;
+
+    smp_resume();
 
     if (flags & (1u << 9))
         __asm__ volatile("sti" ::: "memory");

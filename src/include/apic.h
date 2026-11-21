@@ -52,6 +52,10 @@
 /* Vector for TLB shootdown IPIs (handler in mm/paging.c) */
 #define TLB_IPI_VECTOR       0x31
 
+/* Vector for parking APs before a BSP-only real-mode BIOS transition
+ * (handler in arch/i386/smp.c) */
+#define SMP_QUIESCE_IPI_VECTOR 0x32
+
 /* Spurious Vector Register bits */
 #define APIC_SPURIOUS_ENABLE  (1 << 8)
 
@@ -89,6 +93,11 @@
 
 /* Set to 1 once APIC mode is active (checked by irq.c for EOI). */
 extern int using_apic;
+
+/* Raw LAPIC MMIO accessors.  lapic_write() reads the register back to
+ * flush the APIC write buffer; both are safe from any CPU and any context. */
+void     lapic_write(uint32_t reg, uint32_t val);
+uint32_t lapic_read(uint32_t reg);
 
 /*
  * apic_init - Enable the local APIC on the current CPU.

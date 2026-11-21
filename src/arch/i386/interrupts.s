@@ -184,6 +184,16 @@ irq_vec49:
     push $49
     jmp irq_common_stub
 
+/* AP quiesce IPI — vector 50.  Handler: smp_quiesce_ipi_callback
+ * (arch/i386/smp.c).  Release is a shared-flag write, so only the
+ * request direction needs an IPI. */
+.global irq_vec50
+irq_vec50:
+    cli
+    push $0
+    push $50
+    jmp irq_common_stub
+
 /**
  * @brief Common handler for Hardware IRQs.
  */

@@ -6,7 +6,8 @@
  * hands the screen to the framebuffer console.  Leaving unmaps the LFB,
  * restores VGA text mode, and returns terminal ownership to the VGA backend.
  *
- * Thread-safety: BSP-only; the single-CPU spike refuses to run with APs.
+ * Thread-safety: BSP-only.  APs are parked around every VBE call, so the
+ * real-mode thunk never overlaps another CPU's scheduling or IPIs.
  */
 
 #define pr_fmt(fmt) "[GFXMODE] " fmt
@@ -39,9 +40,8 @@ int gfx_mode_enter(void)
     if (gfx_is_ready())
         return 0;
 
-    if (cpu_count != 1 || cpu_id() != 0) {
-        pr_err("refusing switch with %d CPUs; AP quiescing is not implemented\n",
-               cpu_count);
+    if (cpu_id() != 0) {
+        pr_err("gfx_mode_enter: BSP only\n");
         return -EINVAL;
     }
 
@@ -109,11 +109,6 @@ int gfx_runtime_selftest(void)
     int failures = 0;
     int pixel_failures;
     int ret;
-
-    if (cpu_count != 1) {
-        pr_serial("GFXRT FAIL single CPU required, got %d\n", cpu_count);
-        return -EINVAL;
-    }
 
     terminal_initialize();
     terminal_writestring("JexOS runtime VBE test\n");

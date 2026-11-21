@@ -84,6 +84,14 @@ void ap_scheduler_loop(void);
  * after init_lapic_timer()). */
 void smp_timers_go(void);
 
+/* smp_quiesce - Park every online AP before the BSP enters real mode.
+ * Calls must be paired with smp_resume().  BSP-only; returns 0 when there
+ * are no APs to park. */
+int  smp_quiesce(void);
+
+/* smp_resume - Release APs parked by smp_quiesce(). */
+void smp_resume(void);
+
 /* Mailbox API */
 int  mailbox_send(int target_cpu, mailbox_slot_t* msg);
 int  mailbox_recv(mailbox_t* mb, mailbox_slot_t* msg);
