@@ -28,6 +28,10 @@
 #include "timer.h"
 #endif
 
+#ifdef JEXOS_GFX_WIDGETS_TEST
+#include "libgfx.h"
+#endif
+
 /**
  * Switch from VGA text to the 640x480x32 linear framebuffer.
  *
@@ -108,6 +112,62 @@ int gfx_mode_leave(void)
 #define GFXRT_INPUT_DWELL_MS GFXRT_DWELL_MS
 #endif
 
+#ifdef JEXOS_GFX_WIDGETS_TEST
+#define GFXRT_WIDGET_DWELL_MS 4000u
+
+static void widget_demo_action(lg_widget_t* widget)
+{
+    (void)widget;
+}
+
+/*
+ * Draw the phase-4 widget demo into the real framebuffer.  The host takes a
+ * screendump while the kernel dwells, so this is the end-to-end proof that
+ * libgfx renders through the same surface code the host tests exercise.
+ */
+static void gfx_widgets_demo(void)
+{
+    static char field_text[] = "hello";
+    static const char* const menu_items[] = { "File", "Edit", "View" };
+
+    const gfx_info_t* info = gfx_get_info();
+    lg_surface_t surface;
+    lg_ui_t ui;
+    lg_widget_t window;
+    lg_button_t button;
+    lg_textfield_t field;
+    lg_menu_t menu;
+
+    lg_surface_init(&surface, (void*)info->lfb, (int32_t)info->width,
+                    (int32_t)info->height, (int32_t)(info->pitch >> 2),
+                    info->red_pos, info->green_pos, info->blue_pos);
+    lg_surface_clear(&surface, LG_RGB(0x20, 0x40, 0x60));
+
+    lg_window_init(&window, 60, 60, 500, 300, "libgfx demo");
+    lg_button_init(&button, 80, 100, 120, 30, "OK");
+    lg_textfield_init(&field, 220, 100, 200, 30, field_text,
+                      (uint16_t)sizeof(field_text));
+    lg_menu_init(&menu, 80, 150, 120, 22, menu_items, 3);
+
+    /* Open the dropdown so the capture covers menu rows and the highlight. */
+    menu.open = 1;
+    menu.selected = 1;
+
+    lg_widget_add(&window, &button.base);
+    lg_widget_add(&window, &field.base);
+    lg_widget_add(&window, &menu.base);
+    lg_button_set_action(&button, widget_demo_action);
+    lg_menu_set_action(&menu, widget_demo_action);
+
+    lg_ui_init(&ui, &window);
+    lg_ui_focus(&ui, &field.base);
+    lg_ui_draw(&ui, &surface);
+    lg_surface_text(&surface, 80, 240, "integer-only widgets", LG_WHITE);
+    pr_serial("libgfx widgets demo drawn\n");
+}
+#endif
+
+#ifndef JEXOS_GFX_WIDGETS_TEST
 /**
  * Drain the shared input queue for a dwell window, logging each event.
  *
@@ -137,6 +197,7 @@ static void gfx_runtime_input_dwell(uint32_t milliseconds)
         sleep(GFXRT_INPUT_SLICE_MS);
     }
 }
+#endif /* !JEXOS_GFX_WIDGETS_TEST */
 
 /**
  * Automatic phase-2 round trip used by `make test-gfx-runtime`.
@@ -165,10 +226,18 @@ int gfx_runtime_selftest(void)
         return ret;
     }
 
+#ifdef JEXOS_GFX_WIDGETS_TEST
+    gfx_widgets_demo();
+    pixel_failures = 0;
+    mouse_redraw();
+    pr_serial("GFXRT gfx-active\n");
+    sleep(GFXRT_WIDGET_DWELL_MS);
+#else
     pixel_failures = gfx_selftest();
     mouse_redraw();
     pr_serial("GFXRT gfx-active\n");
     gfx_runtime_input_dwell(GFXRT_INPUT_DWELL_MS);
+#endif
 
     ret = gfx_mode_leave();
     if (ret) {

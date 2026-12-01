@@ -2,7 +2,8 @@
 # gfx-runtime-shot.sh - capture the phase-2 text → LFB → text round trip.
 #
 # Usage: gfx-runtime-shot.sh <iso> <disk> <serial-log> <monitor-sock> \
-#                            <before-ppm> <active-ppm> <restored-ppm>
+#                            <before-ppm> <active-ppm> <restored-ppm> \
+#                            [active-checker]
 #
 # The kernel prints GFXRT markers and dwells in each mode so the host can
 # take deterministic QEMU screendumps.  No GUI is opened.
@@ -16,6 +17,7 @@ sock=${4:?missing monitor socket}
 before=${5:?missing before ppm}
 active=${6:?missing active ppm}
 restored=${7:?missing restored ppm}
+active_checker=${8:-tools/check_gfx_ppm.py}
 qemu=${QEMU:-qemu-system-i386}
 smp=${SMP_CPUS:-1}
 
@@ -77,7 +79,7 @@ python3 tools/check_gfx_text_mode.py "$before" before
 
 wait_marker "GFXRT gfx-active"
 dump_screen "$active"
-python3 tools/check_gfx_ppm.py "$active"
+python3 "$active_checker" "$active"
 
 wait_marker "GFXRT text-restored"
 dump_screen "$restored"

@@ -170,6 +170,17 @@ DELIVERY  = jexosg-gfx-input.img
 BOOT_IMG  = $(BUILD)/jexos-gfx-input.boot.img
 OBJ_DIR   = $(BUILD)/obj-gfx-input
 endif
+ifeq ($(FLAVOR),gfx-widgets)
+# Widget-demo variant of gfx-runtime.  Draws a libgfx window, button, text
+# field and open menu, then dwells so the host can capture the framebuffer.
+CFLAGS   += -DJEXOS_GFX -DJEXOS_GFX_RUNTIME -DJEXOS_GFX_WIDGETS_TEST
+KERNEL    = jexos-gfx-widgets.bin
+IMG       = jexos-gfx-widgets.img
+ISO       = jexos-gfx-widgets.iso
+DELIVERY  = jexosg-gfx-widgets.img
+BOOT_IMG  = $(BUILD)/jexos-gfx-widgets.boot.img
+OBJ_DIR   = $(BUILD)/obj-gfx-widgets
+endif
 BOOTSECT  = $(BUILD)/bootsect.bin
 LOADER    = $(BUILD)/loader.bin
 LOADER_ELF = $(BUILD)/loader.elf
@@ -717,6 +728,21 @@ test-gfx-runtime:
 test-gfx-runtime-smp: GFXRT_SMP = 2
 test-gfx-runtime-smp: test-gfx-runtime
 
+# End-to-end libgfx rendering check: boot, draw the widget demo, and verify
+# the window, button, text field, menu highlight and label pixels through a
+# headless screendump.
+test-gfx-widgets:
+	$(Q)rm -f $(BUILD)/run-jexos-gfx-widgets.iso $(BUILD)/gfx-widgets.img
+	$(Q)$(MAKE) FLAVOR=gfx-widgets GRUB_TIMEOUT=0 \
+		$(BUILD)/run-jexos-gfx-widgets.iso $(BUILD)/run-jexos-gfx-widgets.img
+	$(Q)cp $(BUILD)/run-jexos-gfx-widgets.img $(BUILD)/gfx-widgets.img
+	$(Q)tools/gfx-runtime-shot.sh \
+		$(BUILD)/run-jexos-gfx-widgets.iso \
+		$(BUILD)/gfx-widgets.img $(BUILD)/gfx-widgets-serial.log \
+		$(BUILD)/gfx-widgets-monitor.sock $(BUILD)/gfx-widgets-before.ppm \
+		$(BUILD)/gfx-widgets-active.ppm \
+		$(BUILD)/gfx-widgets-restored.ppm tools/check_libgfx_demo.py
+
 # Headless PS/2 input check.  The gfx-input flavor dwells longer in LFB while
 # the host injects mouse motion and button clicks through QEMU's monitor.
 test-gfx-input:
@@ -814,6 +840,6 @@ help:
 
 -include $(DEPS)
 
-.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx test-gfx-runtime test-gfx-runtime-smp test-gfx-input run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
+.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx test-gfx-runtime test-gfx-runtime-smp test-gfx-input test-gfx-widgets test-libgfx run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
 
 FORCE:
