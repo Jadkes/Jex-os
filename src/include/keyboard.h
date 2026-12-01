@@ -14,6 +14,12 @@
 #define KBD_RELEASE_BIT      0x80    /* break code flag            */
 #define KBD_EXT_PREFIX       0xE0    /* extended-key prefix byte   */
 
+/* Controller/device protocol replies that can be delivered on IRQ1 when a
+ * PS/2 mouse probe re-enables the keyboard port; they are not keystrokes. */
+#define KBD_ACK              0xFA
+#define KBD_SELFTEST_OK      0xAA
+#define KBD_RESEND           0xFE
+
 /* Pseudo-ASCII values the tables emit for extended keys.
  * Consumers (shell, editor) match on these. */
 #define KEY_HOME             0x84

@@ -7,6 +7,7 @@
  */
 
 #include "keyboard.h"
+#include "input.h"
 #include "kernel/atomic.h"
 #include "ringbuf.h"
 #include "spinlock.h"
@@ -94,6 +95,17 @@ unsigned char kbdus_shifted[128] = {
 bool shift_held = false;
 bool ctrl_held = false;
 
+/* Map the modifier flags into the input event mask. */
+static uint8_t key_modifiers(void)
+{
+    uint8_t modifiers = 0;
+    if (shift_held)
+        modifiers |= INPUT_MOD_SHIFT;
+    if (ctrl_held)
+        modifiers |= INPUT_MOD_CTRL;
+    return modifiers;
+}
+
 /* Keyboard ring buffer — ISR produces, shell consumes (SPSC, no locks) */
 static ringbuf_t kbd_ring;
 static volatile uint8_t kbd_storage[KBD_BUF_SIZE];
@@ -113,13 +125,28 @@ static spinlock_t kbd_ring_lock = SPINLOCK_INIT;
  */
 void keyboard_callback(registers_t *regs) {
     uint8_t scancode = inb(KBD_DATA_PORT);
-
     if (scancode == KBD_EXT_PREFIX)
+        return;
+    if (scancode == KBD_ACK || scancode == KBD_SELFTEST_OK ||
+        scancode == KBD_RESEND || scancode == 0)
         return;
 
     if (scancode & KBD_RELEASE_BIT) {
-        /* Break code: track modifier releases */
+        /* Break code: track modifier releases and report the key-up. */
         uint8_t released_code = scancode & ~KBD_RELEASE_BIT;
+        if (released_code < 128) {
+            char released = shift_held ? kbdus_shifted[released_code]
+                                       : kbdus[released_code];
+            if (released != 0) {
+                input_event_t event = {
+                    .type = INPUT_KEY,
+                    .pressed = 0,
+                    .key = (uint8_t)released,
+                    .modifiers = key_modifiers(),
+                };
+                (void)input_submit(&event);
+            }
+        }
         if (released_code == SCAN_LEFT_SHIFT || released_code == SCAN_RIGHT_SHIFT) shift_held = false;
         if (released_code == SCAN_CTRL) ctrl_held = false;
     } else {
@@ -129,6 +156,16 @@ void keyboard_callback(registers_t *regs) {
         if (scancode == SCAN_CTRL) { ctrl_held = true; return; }
 
         char c = shift_held ? kbdus_shifted[scancode] : kbdus[scancode];
+
+        if (c != 0) {
+            input_event_t event = {
+                .type = INPUT_KEY,
+                .pressed = 1,
+                .key = (uint8_t)c,
+                .modifiers = key_modifiers(),
+            };
+            (void)input_submit(&event);
+        }
 
         /* Handle Ctrl combinations for shell/editor shortcuts */
         if (ctrl_held) {
