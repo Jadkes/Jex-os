@@ -36,7 +36,7 @@ decision.
 | 1 | Framebuffer text console: 8x16 font, scrolling, software cursor | `help` / `free` readable in GTK; `run-test` green | done |
 | 2 | **Runtime VBE mode switch spike**: text → LFB → text round trip on the BSP | Headless screendump proves both modes; failed switch leaves text shell alive; APs parked around each BIOS call | done (1 and 2 CPUs) |
 | 3 | PS/2 mouse driver + input event queue | Pointer follows QEMU mouse, events reported on serial, clipped to screen | done (headless `test-gfx-input`) |
-| 4 | `libgfx`: core primitives, text, blit, offscreen buffer, then widgets | Documented API; headless tests; two apps share the widget set | planned |
+| 4 | `libgfx`: core primitives, text, blit, offscreen buffer, then widgets | Documented API; host ASan/UBSan tests; headless widget-demo screendump | done |
 | 5 | App registry + first built-in apps, launched by name from the shell | Typing `paint` enters graphics and exit returns to the text shell with the prompt intact | planned |
 | 6 | Ring-3 ELF apps: graphics/input syscalls + userspace lib + rootfs injection | An app built as ELF launches by name and uses the same lib; a crash does not kill the kernel | planned |
 | 7 | Decide whether graphics ever becomes the default boot | Explicit choice recorded here, no silent switch | open |
@@ -155,10 +155,12 @@ phase 1 the `gfx` flavor clears the bars and shows the framebuffer console;
 is the only routine target allowed to open a GUI window.
 
 Regression checks after any graphics change: `make run-test` (normal text
-boot, no `[GFX]` lines, `SELFTEST PASS`), `make all` (0 warnings),
-`make check-v3` (0 failures), `make test-gfx-input` (`gfx-input: PASS`), and
-`make test-gfx-console` (`gfx-console: PASS`, `gfx-console-help: PASS`).
-The latter types `help`,
+boot, no `[GFX]` lines, `SELFTEST PASS`), `make all` (no new warnings;
+pre-existing `paging.c` strict-aliasing warnings still appear on a full
+rebuild), `make check-v3` (0 failures), `make test-libgfx` (`libgfx: PASS`),
+`make test-gfx-widgets` (`libgfx-demo: PASS`), `make test-gfx-input`
+(`gfx-input: PASS`), and `make test-gfx-console`
+(`gfx-console: PASS`, `gfx-console-help: PASS`). The latter types `help`,
 waits for the pager, decodes the screendump with the kernel's 8x16 font, and
 fails if scrolled lines are duplicated, overwritten, or left as ghosts.
 
@@ -172,8 +174,9 @@ Per-phase checks:
 - Phase 3: `make test-gfx-input` injects `mouse_move` / `mouse_button` through
   the QEMU monitor, checks two screendumps for the pointer outline at the
   reported coordinates, and verifies the old outline was restored.
-- Phase 4: host-side tests for clipping/geometry plus a screendump of a
-  widget demo.
+- Phase 4: `make test-libgfx` runs clipping/primitive/widget tests under
+  ASan and UBSan on the host; `make test-gfx-widgets` boots the real LFB and
+  verifies a widget-demo screendump.
 - Phase 5: launch `paint` by name in headless QEMU, screendump, exit, and
   confirm the text prompt returned.
 - Phase 6: launch the ELF version the same way and confirm a deliberate
@@ -328,23 +331,77 @@ keyboard path.
 
 ## Phase 4 — `libgfx`
 
-Kernel-side library, integer-only (the kernel is built with `-mno-80387`).
-No floats in primitives, blending or geometry.
+Implemented in `src/include/libgfx.h`, `src/lib/libgfx.c` and
+`src/lib/libgfx_widgets.c`. The kernel is built with `-mno-80387`, so the
+whole library is integer-only: no floats, no libc, and no 64-bit arithmetic
+(the kernel links with `-nostdlib`, so `__muldi3`/`__udivdi3` would be
+undefined).
 
-**Core:** `gfx_surface_t` (dimensions, pitch, pixel pointer), colour packing
-and integer alpha blend, `clear`, `putpixel`, horizontal/vertical lines,
-Bresenham line, filled rect, circle, triangle, blit with clipping,
-`gfx_draw_text()` using the existing 8x16 font, offscreen surface and
-`gfx_present()` for double buffering.
+**Core.** `lg_surface_t` wraps caller-owned pixels with width, height, stride
+and RGB field positions. Colours are canonical `0x00RRGGBB`; every read and
+write converts through the surface's positions, so the same drawing code
+works on the LFB (whose positions come from VBE) and on a canonical offscreen
+buffer. The surface is never allocated by the library: the caller supplies
+the buffer, which keeps `libgfx` usable from kernel, userspace and the host
+test without an allocator dependency.
 
-**Widgets:** window with title bar and close area, button with hit test,
-menu bar and pull-down, text field, label/panel, and a small dispatch loop
-that routes events to the focused widget. Widgets draw only through the
-core — no direct LFB writes.
+Primitives: `lg_surface_clear`, `pixel`, `fill_rect`, `rect`, Bresenham
+`line`, midpoint `circle`, `fill_circle`, `triangle`, `fill_triangle`
+(half-space rasterisation), clipped `blit` with format conversion, and
+`text` / `text_bg` using the existing 8x16 raster font. Every primitive clips
+against the surface, including negative and fully-off-screen rectangles and
+source/destination blit rectangles. Offscreen rendering is
+`lg_surface_init()` on a local buffer followed by `lg_surface_blit()` to the
+framebuffer.
 
-The API lives in `src/include/libgfx.h` with a header comment for every
-public function and host-side tests for clipping and geometry where
-practical. Headless PPM checks verify the rendered result.
+**Widgets.** `lg_ui_t` owns the root widget, focus, the pointer-capture target
+and an `lg_theme_t`. `lg_window_t`, `lg_button_t`, `lg_menu_t` and
+`lg_textfield_t` all embed `lg_widget_t` and draw only through the core.
+Windows draw a body, border and title bar; buttons track press state and
+activate on click or Enter/Space; menus open a dropdown, support arrow-key
+selection and dismiss on an outside click; text fields edit a caller-owned
+buffer with cursor movement, Backspace and Delete. `lg_ui_dispatch()` routes
+pointer and key events, Tab/Shift-Tab move focus in draw order, and later
+siblings are topmost for hit-testing so popups can extend outside a parent.
+
+Deliberate scope choices: no alpha blending yet (opaque apps do not need it),
+no window manager or overlapping-window damage tracking, no widget
+allocation, and menu rows are the fixed 18 px used by the demo and checker.
+
+**Verification.**
+
+```
+make test-libgfx
+  libgfx: PASS
+```
+
+`tools/test_libgfx.c` builds the library on the host with
+`-fsanitize=address,undefined` and checks clipping in all four directions,
+line/rect/circle/triangle output, source- and destination-clipped blits,
+canonical and BGR pixel packing, glyph pixels, Tab focus order, button
+click/keyboard activation, text-field editing, menu open/select/dismiss and
+hover tracking.
+
+```
+make test-gfx-widgets
+  libgfx-demo: desktop        ok (32, 64, 96)
+  libgfx-demo: title          ok (64, 80, 96)
+  libgfx-demo: window         ok (48, 56, 64)
+  libgfx-demo: button         ok (192, 192, 192)
+  libgfx-demo: field          ok (240, 240, 255)
+  libgfx-demo: menu-bar       ok (192, 192, 192)
+  libgfx-demo: menu-highlight ok (0, 0, 128)
+  libgfx-demo: border         ok (0, 0, 0)
+  libgfx-demo: button-label   ok (43 pixels)
+  libgfx-demo: field-text     ok (103 pixels)
+  libgfx-demo: PASS
+```
+
+The `gfx-widgets` flavor switches to the LFB, draws a libgfx window with a
+button, focused text field and open menu, dwells for a screendump, then
+restores VGA text. `tools/check_libgfx_demo.py` verifies the same colours
+and text pixels through QEMU's output, so host tests and the real
+framebuffer path cannot drift apart silently.
 
 ## Phase 5 — built-in apps, DOS style
 
