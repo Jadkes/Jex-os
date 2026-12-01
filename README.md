@@ -28,6 +28,10 @@ filesystem, and a self-hosting TCC compiler.
   task↔ISR handshakes, spinlocks for short sections, atomics everywhere shared
   state crosses CPUs; illegal sleeps (mutex under ISR/irqs-off) panic loudly
   instead of deadlocking quietly
+- **Graphics** — DOS-style app platform: boot stays in VGA text mode and
+  `paint`/`demo` switch into a linear framebuffer on launch, restoring the
+  prompt on exit; integer-only `libgfx` supplies the clipped primitives,
+  input events and retained widgets behind them
 - **Shell** — tab completion, command history, `ps`/`kill`/`top`, vix editor
 - **Debugging** — panic screen with register dump and stack trace, `dmesg`,
   GDB stub, ftrace-lite; a dedicated-stack double-fault landing pad
@@ -56,6 +60,9 @@ make check-v3    # build and verify the JexFS v3 test image on the host
 make crash-sim   # crash the v3 writer and journal at every write, then verify each image
 make run-boottime  # boot the timing build with the normal GRUB menu
 make measure-boot  # headless boot timing: kernel ms + host ms incl. GRUB
+make run-gfx           # graphics console in a QEMU window
+make test-gfx-apps     # headless paint/demo round trip (screendumps)
+make test-gfx-apps-smp # same round trip on four CPUs
 ```
 
 Boots with GRUB by default, which gives the kernel a proper memory map
@@ -93,6 +100,7 @@ Requires `gcc` (i386), `binutils`, `python3`, `grub2-tools`, and
 - [x] Disk-first rootfs: mount the on-disk copy and return the 64 MB GRUB module to the PMM (61,708 → 127,232 KB free on a 128 MB guest)
 - [ ] JexFS v3: 32-bit block numbers + 4 KB blocks, extent tree, metadata journal + ordered data, crc32c checksums; phases 0–4 are done (format, `mkjexfs3`/`jexfsck3`, kernel mount, journal + writable path, depth-2 extents, hashed directories and a host v2→v3 converter); booting v3 as the live rootfs is not done — the system still boots v2
 - [x] TLB shootdown IPIs: `free_kernel_stack()` flushes remote TLBs via IPI before returning frames to PMM
+- [x] Graphics app platform: a DOS-style VGA-text shell that switches into a linear framebuffer for `paint` and `demo`, backed by an integer-only `libgfx`; ring-3 apps and the default-boot decision are the remaining phases
 - [x] 64 MB disk image: `IMG_BLOCKS=65536` blocks, the maximum JexFS can address with 16-bit block numbers
 - [x] Audio: AC'97 44.1 kHz stereo PCM, MP3 playback from JexFS, and build-time MP3 transcoding for `rootfs/`
 - [ ] PID 2 boot stack page: give the BSP task a proper kernel stack page so ISR frames never land on the real boot stack (eliminates SMP iret corruption class)
@@ -100,6 +108,18 @@ Requires `gcc` (i386), `binutils`, `python3`, `grub2-tools`, and
 - [ ] Pipes & redirection
 
 ## Status
+
+Unreleased — graphics: the system now has a DOS-style app platform on top
+of the text shell. Boot stays in VGA text mode; `paint` and `demo` switch
+into a linear framebuffer on launch and restore the prompt on exit, backed
+by an integer-only `libgfx` (clipped primitives, input events, retained
+widgets). Headless screendumps verify the paint strokes, the restored text
+mode and the widget gallery, including a four-CPU round trip. Building it
+exposed two SMP deadlocks, both fixed: `smp_quiesce()` aimed its park IPIs
+at the wrong LAPIC because the destination went into `ICR_LOW`'s reserved
+bits, and the scheduler re-took `tasklist_lock` with interrupts enabled
+after its idle `hlt`, so a timer tick could deadlock a CPU against itself
+under sustained mouse motion.
 
 v0.8.0: bigger disk, the RAM back, and working audio. The JexFS image is
 now 64 MB — the v2 format's ceiling, since inode block numbers are 16-bit
