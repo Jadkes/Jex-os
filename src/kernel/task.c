@@ -510,11 +510,20 @@ void task_switch_impl() {
                 (!task_is_runnable(ct) ||
                  (ct->on_cpu != -1 && ct->on_cpu != me))) {
                 spin_unlock(&tasklist_lock);
-                /* Nothing to run: re-enable interrupts so the timer can
-                 * come back and rescan on the next tick, then halt.
-                 * Single-shot hlt (not infinite loop): the timer ISR must
-                 * return normally so the outgoing task's saved context is
-                 * not overwritten by a nested task_switch frame. */
+
+                /* An interrupt-driven switch must not halt in this frame.
+                 * The interrupted code is already an idle hlt (the blocked
+                 * task's own wait frame); halting here would let the next
+                 * timer tick nest another task_switch_impl on top, growing
+                 * the stack by one frame per tick until it corrupts the
+                 * task's saved context.  Return and let that hlt wait. */
+                if (outgoing->isr_depth > 0) {
+                    __asm__ volatile("sti");
+                    return;
+                }
+
+                /* Direct blocking switch: this IS the task's wait frame,
+                 * so halt here until a wake makes it runnable again. */
                 __asm__ volatile("sti");
                 asm volatile("hlt");
                 spin_lock(&tasklist_lock);
@@ -541,6 +550,20 @@ void task_switch_impl() {
             panic_assert("No runnable task after signal delivery",
                          __FILE__, __LINE__);
         ct->on_cpu = me;
+    }
+
+    /*
+     * The scan picked the task that is already running: nothing else is
+     * schedulable.  Do not reload its saved context -- an interrupt may
+     * already have switched it out and back, leaving ct->eip/esp pointing
+     * into an interrupt frame that has since been unwound.  Continue on
+     * the live stack instead.
+     */
+    if (ct == outgoing) {
+        spin_unlock(&tasklist_lock);
+        sched_watchdog_reset();
+        __asm__ volatile("sti");
+        return;
     }
 
     spin_unlock(&tasklist_lock);
