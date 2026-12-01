@@ -2,9 +2,11 @@
  * @file gfx_mode.h
  * @brief Runtime graphics-mode enter/leave API.
  *
- * Phase 2 is BSP-only and single-CPU.  The test-only selftest marker API is
- * compiled into the gfx-runtime flavor so headless captures can observe the
- * text → LFB → text round trip without a shell command.
+ * Entry runs on the BSP; APs are parked around every VBE call and released
+ * afterwards.  The mode switch does not paint the mouse pointer: callers draw
+ * their content first and then call mouse_redraw().  The test-only selftest
+ * marker API is compiled into the gfx-runtime flavor so headless captures can
+ * observe the text → LFB → text round trip without a shell command.
  */
 
 #ifndef GFX_MODE_H

@@ -17,6 +17,8 @@
 
 #include "gfx.h"
 #include "gfx_mode.h"
+#include "input.h"
+#include "mouse.h"
 #include "vbe.h"
 #include "terminal.h"
 #include "smp.h"
@@ -95,7 +97,46 @@ int gfx_mode_leave(void)
 
 #ifdef JEXOS_GFX_RUNTIME
 
-#define GFXRT_DWELL_MS 2000
+#define GFXRT_DWELL_MS      2000u
+#define GFXRT_INPUT_SLICE_MS 20u
+
+/* The input-capture flavor dwells longer so the host can inject mouse
+ * motion and button changes through QEMU's monitor while LFB is active. */
+#ifdef JEXOS_GFX_INPUT_TEST
+#define GFXRT_INPUT_DWELL_MS 10000u
+#else
+#define GFXRT_INPUT_DWELL_MS GFXRT_DWELL_MS
+#endif
+
+/**
+ * Drain the shared input queue for a dwell window, logging each event.
+ *
+ * The host injects mouse motion through QEMU's monitor and waits for the
+ * INPUT markers, so input can be verified without a GUI window.
+ */
+static void gfx_runtime_input_dwell(uint32_t milliseconds)
+{
+    for (uint32_t elapsed = 0; elapsed < milliseconds;
+         elapsed += GFXRT_INPUT_SLICE_MS) {
+        input_event_t event;
+        while (input_poll(&event) == 0) {
+            if (event.type == INPUT_MOUSE_MOVE) {
+                pr_serial("INPUT mouse dx=%d dy=%d x=%u y=%u buttons=0x%x\n",
+                          event.dx, event.dy, (unsigned)event.x,
+                          (unsigned)event.y, (unsigned)event.buttons);
+            } else if (event.type == INPUT_MOUSE_BUTTON) {
+                pr_serial("INPUT button pressed=%u buttons=0x%x x=%u y=%u\n",
+                          (unsigned)event.pressed, (unsigned)event.buttons,
+                          (unsigned)event.x, (unsigned)event.y);
+            } else if (event.type == INPUT_KEY) {
+                pr_serial("INPUT key %u pressed=%u mods=0x%x\n",
+                          (unsigned)event.key, (unsigned)event.pressed,
+                          (unsigned)event.modifiers);
+            }
+        }
+        sleep(GFXRT_INPUT_SLICE_MS);
+    }
+}
 
 /**
  * Automatic phase-2 round trip used by `make test-gfx-runtime`.
@@ -125,8 +166,9 @@ int gfx_runtime_selftest(void)
     }
 
     pixel_failures = gfx_selftest();
+    mouse_redraw();
     pr_serial("GFXRT gfx-active\n");
-    sleep(GFXRT_DWELL_MS);
+    gfx_runtime_input_dwell(GFXRT_INPUT_DWELL_MS);
 
     ret = gfx_mode_leave();
     if (ret) {

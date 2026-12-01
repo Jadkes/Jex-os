@@ -159,6 +159,17 @@ DELIVERY  = jexosg-gfx-runtime.img
 BOOT_IMG  = $(BUILD)/jexos-gfx-runtime.boot.img
 OBJ_DIR   = $(BUILD)/obj-gfx-runtime
 endif
+ifeq ($(FLAVOR),gfx-input)
+# Input-capture variant of gfx-runtime.  The selftest holds LFB for longer so
+# the host can inject PS/2 mouse motion and buttons through QEMU's monitor.
+CFLAGS   += -DJEXOS_GFX -DJEXOS_GFX_RUNTIME -DJEXOS_GFX_INPUT_TEST
+KERNEL    = jexos-gfx-input.bin
+IMG       = jexos-gfx-input.img
+ISO       = jexos-gfx-input.iso
+DELIVERY  = jexosg-gfx-input.img
+BOOT_IMG  = $(BUILD)/jexos-gfx-input.boot.img
+OBJ_DIR   = $(BUILD)/obj-gfx-input
+endif
 BOOTSECT  = $(BUILD)/bootsect.bin
 LOADER    = $(BUILD)/loader.bin
 LOADER_ELF = $(BUILD)/loader.elf
@@ -694,6 +705,18 @@ test-gfx-runtime:
 test-gfx-runtime-smp: GFXRT_SMP = 2
 test-gfx-runtime-smp: test-gfx-runtime
 
+# Headless PS/2 input check.  The gfx-input flavor dwells longer in LFB while
+# the host injects mouse motion and button clicks through QEMU's monitor.
+test-gfx-input:
+	$(Q)rm -f $(BUILD)/run-jexos-gfx-input.iso $(BUILD)/gfx-input.img
+	$(Q)$(MAKE) FLAVOR=gfx-input GRUB_TIMEOUT=0 \
+		$(BUILD)/run-jexos-gfx-input.iso $(BUILD)/run-jexos-gfx-input.img
+	$(Q)cp $(BUILD)/run-jexos-gfx-input.img $(BUILD)/gfx-input.img
+	$(Q)tools/gfx-input-shot.sh $(BUILD)/run-jexos-gfx-input.iso \
+		$(BUILD)/gfx-input.img $(BUILD)/gfx-input-serial.log \
+		$(BUILD)/gfx-input-monitor.sock $(BUILD)/gfx-input-moved.ppm \
+		$(BUILD)/gfx-input-restored.ppm
+
 debug:
 	$(Q)$(MAKE) FLAVOR=debug all
 
@@ -779,6 +802,6 @@ help:
 
 -include $(DEPS)
 
-.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx test-gfx-runtime test-gfx-runtime-smp run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
+.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx test-gfx-runtime test-gfx-runtime-smp test-gfx-input run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
 
 FORCE:
