@@ -163,9 +163,10 @@ void kernel_main(uint32_t magic, multiboot_info_t* mboot_info) {
     initcalls_run();
 
 #ifdef JEXOS_GFX
-#ifndef JEXOS_GFX_RUNTIME
+#if !defined(JEXOS_GFX_RUNTIME) && !defined(JEXOS_GFX_APPS)
     /* Paging is live after the early initcalls, so the LFB can be mapped.
-     * The runtime flavor has no boot-time VBE block; it switches later. */
+     * The runtime and app flavors have no boot-time VBE block; they switch
+     * later, per shell command. */
     if (gfx_init() < 0) {
         pr_err("graphics init failed\n");
 #ifdef JEXOS_GFX_TEST
@@ -186,7 +187,7 @@ void kernel_main(uint32_t magic, multiboot_info_t* mboot_info) {
         /* The test flavor exits above, so only the shell flavor sees this. */
         gfx_console_init();
     }
-#endif /* JEXOS_GFX_RUNTIME */
+#endif /* !JEXOS_GFX_RUNTIME && !JEXOS_GFX_APPS */
 #endif
 
     lockdep_init();

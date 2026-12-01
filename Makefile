@@ -181,6 +181,18 @@ DELIVERY  = jexosg-gfx-widgets.img
 BOOT_IMG  = $(BUILD)/jexos-gfx-widgets.boot.img
 OBJ_DIR   = $(BUILD)/obj-gfx-widgets
 endif
+ifeq ($(FLAVOR),gfx-apps)
+# Phase-5 apps flavor: boots in normal VGA text, starts the text shell, and
+# lets `paint`/`demo` switch to the LFB on demand.  No boot-time video block
+# is requested, so the default boot path never changes.
+CFLAGS   += -DJEXOS_GFX -DJEXOS_GFX_APPS
+KERNEL    = jexos-gfx-apps.bin
+IMG       = jexos-gfx-apps.img
+ISO       = jexos-gfx-apps.iso
+DELIVERY  = jexosg-gfx-apps.img
+BOOT_IMG  = $(BUILD)/jexos-gfx-apps.boot.img
+OBJ_DIR   = $(BUILD)/obj-gfx-apps
+endif
 BOOTSECT  = $(BUILD)/bootsect.bin
 LOADER    = $(BUILD)/loader.bin
 LOADER_ELF = $(BUILD)/loader.elf

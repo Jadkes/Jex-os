@@ -41,6 +41,7 @@
 #include "mp3.h"
 #include "jexos/errno.h"
 #include "boottime.h"
+#include "apps.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -1094,6 +1095,11 @@ void help_command() {
     more_prompt(&hlp_line);
     terminal_writestring("  top        - Show per-task CPU usage\n");
     more_prompt(&hlp_line);
+#ifdef JEXOS_GFX
+    terminal_writestring("  paint      - Mouse painting with colour swatches\n");
+    more_prompt(&hlp_line);
+    terminal_writestring("  demo       - Widget gallery shared with paint\n");
+#endif
 }
 
 /**
@@ -1428,6 +1434,42 @@ static void lockdep_command(void)
 /**
  * @brief Parse and run the current command in the shell buffer.
  */
+#ifdef JEXOS_GFX
+/*
+ * Launch a registered graphics app when the first token matches its name.
+ * Returns 0 when the line names no app, so the built-in chain below can
+ * still handle it.  The line is split in place; execute_command() clears
+ * the buffer afterwards anyway.
+ */
+static int shell_try_app(void)
+{
+    const app_desc_t* app = app_lookup_line(shell_buffer);
+    if (!app)
+        return 0;
+
+    char* argv[8];
+    int argc = 0;
+    char* scan = shell_buffer;
+
+    while (*scan && argc < (int)(sizeof(argv) / sizeof(argv[0]))) {
+        while (*scan == ' ')
+            scan++;
+        if (*scan == '\0')
+            break;
+        argv[argc++] = scan;
+        while (*scan && *scan != ' ')
+            scan++;
+        if (*scan)
+            *scan++ = '\0';
+    }
+
+    int status = app_launch(app, argc, argv);
+    if (status)
+        terminal_writestring("App exited with an error\n");
+    return 1;
+}
+#endif /* JEXOS_GFX */
+
 void execute_command() {
     terminal_writestring("\n");
     if (buffer_len > 0) {
@@ -1991,6 +2033,11 @@ void execute_command() {
             }
         }
     }
+#ifdef JEXOS_GFX
+    else if (shell_try_app()) {
+        /* The app ran and restored the console; nothing left to dispatch. */
+    }
+#endif
     else if (shell_buffer[0] != '\0') {
         terminal_writestring("Unknown: "); terminal_writestring(shell_buffer); terminal_writestring("\n");
     }
