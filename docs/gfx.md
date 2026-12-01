@@ -35,7 +35,7 @@ decision.
 | 0 | VBE request isolation, LFB mapping, primitives, pixel readback + screendump | `test-gfx` / `gfx-shot` green; normal boot unchanged; boot-to-shell < 1 s | done |
 | 1 | Framebuffer text console: 8x16 font, scrolling, software cursor | `help` / `free` readable in GTK; `run-test` green | done |
 | 2 | **Runtime VBE mode switch spike**: text → LFB → text round trip on the BSP | Headless screendump proves both modes; failed switch leaves text shell alive; APs parked around each BIOS call | done (1 and 2 CPUs) |
-| 3 | PS/2 mouse driver + input event queue | Pointer follows QEMU mouse, events reported on serial, clipped to screen | planned |
+| 3 | PS/2 mouse driver + input event queue | Pointer follows QEMU mouse, events reported on serial, clipped to screen | done (headless `test-gfx-input`) |
 | 4 | `libgfx`: core primitives, text, blit, offscreen buffer, then widgets | Documented API; headless tests; two apps share the widget set | planned |
 | 5 | App registry + first built-in apps, launched by name from the shell | Typing `paint` enters graphics and exit returns to the text shell with the prompt intact | planned |
 | 6 | Ring-3 ELF apps: graphics/input syscalls + userspace lib + rootfs injection | An app built as ELF launches by name and uses the same lib; a crash does not kill the kernel | planned |
@@ -156,20 +156,22 @@ is the only routine target allowed to open a GUI window.
 
 Regression checks after any graphics change: `make run-test` (normal text
 boot, no `[GFX]` lines, `SELFTEST PASS`), `make all` (0 warnings),
-`make check-v3` (0 failures), and `make test-gfx-console`
-(`gfx-console: PASS`, `gfx-console-help: PASS`). The latter types `help`,
+`make check-v3` (0 failures), `make test-gfx-input` (`gfx-input: PASS`), and
+`make test-gfx-console` (`gfx-console: PASS`, `gfx-console-help: PASS`).
+The latter types `help`,
 waits for the pager, decodes the screendump with the kernel's 8x16 font, and
 fails if scrolled lines are duplicated, overwritten, or left as ghosts.
 
-New checks to add with their phases:
+Per-phase checks:
 
 - Phase 2: `make test-gfx-runtime` boots the **text** flavor headless,
   switches modes from an automatic selftest, screendumps, verifies text
   before and the known pattern during LFB, then verifies text again. An
   invalid-mode query exercises the failure path without leaving text.
   `make test-gfx-runtime-smp` repeats it with two CPUs to cover AP parking.
-- Phase 3: QEMU `mouse_move` injection, verify the pointer pixels moved and
-  coordinates appeared on serial.
+- Phase 3: `make test-gfx-input` injects `mouse_move` / `mouse_button` through
+  the QEMU monitor, checks two screendumps for the pointer outline at the
+  reported coordinates, and verifies the old outline was restored.
 - Phase 4: host-side tests for clipping/geometry plus a screendump of a
   widget demo.
 - Phase 5: launch `paint` by name in headless QEMU, screendump, exit, and
@@ -295,16 +297,34 @@ the same round trip with `-smp 2`; both CPU counts pass headlessly.
 
 ## Phase 3 — input
 
-- PS/2 mouse: decode the 3-byte packet (buttons, X/Y deltas), clip to the
-  framebuffer, track a pointer as a small rectangle with save/restore
-  behind it. The PS/2 controller already exists; only the mouse device and
-  packet decoding are new. QEMU's default mouse is relative, so there is
-  no absolute-coordinate shortcut.
-- Keyboard: turn the existing scan-code path into key press/release events.
-- A single `input_event_t` queue (`INPUT_KEY`, `INPUT_MOUSE_MOVE`,
-  `INPUT_MOUSE_BUTTON`) with `input_poll()` / `input_wait()`. Apps consume
-  events; they do not read hardware directly.
-- QEMU monitor `mouse_move` gives headless verification of pointer tracking.
+Implemented in `drivers/mouse.c`, `drivers/input.c`, and the existing
+keyboard path.
+
+- PS/2 mouse: the controller probe disables both ports, enables the
+  keyboard and auxiliary interrupt bits, then sends commands with the
+  `0xD4` "next byte is for the mouse" prefix. Without that prefix QEMU (and
+  real hardware) routes the reset and stream commands to the keyboard.
+  Mouse replies are read only when status bit 5 says the auxiliary output
+  buffer is full; polling plain OBF can return a keyboard byte instead.
+- Packets are the standard 3-byte relative format. X/Y signs and overflow
+  bits are decoded, Y is inverted for framebuffer rows, and the position is
+  clipped to `width - POINTER_W` / `height - POINTER_H`. The pointer is a
+  12x16 one-pixel outline whose background pixels are saved before drawing
+  and restored before each move.
+- Keyboard press/release codes are submitted as `INPUT_KEY` events while the
+  existing `keyboard_read()` ring buffer keeps feeding the shell
+  unchanged. Controller protocol replies (`0xFA`, `0xAA`, `0xFE`) are
+  filtered so a mouse probe cannot surface as a phantom keystroke.
+- `input_event_t` carries `INPUT_KEY`, `INPUT_MOUSE_MOVE`, and
+  `INPUT_MOUSE_BUTTON` through one 64-slot ring. `input_poll()` is
+  non-blocking; `input_wait()` parks on a completion. Both PS/2 interrupts
+  submit under an IRQ-saving lock, and the completion survives a signal
+  that arrives before a waiter.
+- `make test-gfx-input` boots the `gfx-input` flavor, which holds LFB for
+  ten seconds while the host injects relative motion and button changes.
+  The host reads the `INPUT mouse` coordinates from serial, screendumps
+  twice, and checks the new outline and the restored old outline with
+  `tools/check_gfx_pointer.py`.
 
 ## Phase 4 — `libgfx`
 
