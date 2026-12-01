@@ -764,11 +764,17 @@ test-gfx-apps:
 	$(Q)$(MAKE) FLAVOR=gfx-apps GRUB_TIMEOUT=0 \
 		$(BUILD)/run-jexos-gfx-apps.iso $(BUILD)/run-jexos-gfx-apps.img
 	$(Q)cp $(BUILD)/run-jexos-gfx-apps.img $(BUILD)/gfx-apps.img
-	$(Q)tools/gfx-apps-shot.sh \
+	$(Q)SMP_CPUS=$(or $(GFXAPPS_SMP),1) tools/gfx-apps-shot.sh \
 		$(BUILD)/run-jexos-gfx-apps.iso \
 		$(BUILD)/gfx-apps.img $(BUILD)/gfx-apps-serial.log \
 		$(BUILD)/gfx-apps-monitor.sock $(BUILD)/gfx-apps-paint.ppm \
 		$(BUILD)/gfx-apps-restored.ppm $(BUILD)/gfx-apps-demo.ppm
+
+# Same app round trip on four CPUs, the count `make run` uses.  Launch parks
+# every AP around the VBE thunk, so this is the configuration that caught a
+# fixed-IPI addressed to the wrong LAPIC.
+test-gfx-apps-smp: GFXAPPS_SMP = 4
+test-gfx-apps-smp: test-gfx-apps
 
 # Headless PS/2 input check.  The gfx-input flavor dwells longer in LFB while
 # the host injects mouse motion and button clicks through QEMU's monitor.
@@ -867,6 +873,6 @@ help:
 
 -include $(DEPS)
 
-.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx test-gfx-runtime test-gfx-runtime-smp test-gfx-input test-gfx-widgets test-gfx-apps test-libgfx run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
+.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx test-gfx-runtime test-gfx-runtime-smp test-gfx-input test-gfx-widgets test-gfx-apps test-gfx-apps-smp test-libgfx run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
 
 FORCE:

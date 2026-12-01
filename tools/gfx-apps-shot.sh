@@ -19,10 +19,14 @@ paint_ppm=${5:?missing paint ppm}
 restored_ppm=${6:?missing restored ppm}
 demo_ppm=${7:?missing demo ppm}
 qemu=${QEMU:-qemu-system-i386}
+# The app path parks APs around the real-mode VBE thunk, so it is worth
+# running this with more than one CPU: a fixed-IPI aimed at the wrong LAPIC
+# hangs gfx_mode_enter() before the app ever starts.
+smp=${SMP_CPUS:-1}
 
 rm -f "$serial" "$sock" "$paint_ppm" "$restored_ppm" "$demo_ppm"
 
-"$qemu" -cdrom "$iso" -hda "$disk" -display none -no-reboot -smp 1 \
+"$qemu" -cdrom "$iso" -hda "$disk" -display none -no-reboot -smp "$smp" \
     -serial "file:$serial" \
     -monitor "unix:$sock,server,nowait" &
 
@@ -60,6 +64,11 @@ wait_marker() {
 monitor() {
     printf '%s\n' "$1" | socat - "UNIX-CONNECT:$sock" >/dev/null || \
         fail "monitor command failed: $1"
+}
+
+count_marker() {
+    count=$(grep -ac "$1" "$serial" 2>/dev/null) || count=0
+    echo "$count"
 }
 
 dump_screen() {
@@ -121,6 +130,18 @@ wait_marker "PAINT up x=180 y=160"
 
 dump_screen "$paint_ppm"
 python3 tools/check_gfx_apps.py paint "$paint_ppm"
+
+# Keep the app busy after the screenshot.  A scheduler that wedges under
+# load stops emitting pointer markers even though the stroke captured
+# above looked correct.
+base=$(count_marker "PAINT pointer")
+moves=0
+while [ "$moves" -lt 4 ]; do
+    monitor "mouse_move 15 10"
+    moves=$((moves + 1))
+    wait_marker "PAINT pointer" "$((base + moves))"
+    sleep 0.5
+done
 
 # Leave through the app's own Escape handling: the shell must restore text.
 monitor "sendkey esc"
