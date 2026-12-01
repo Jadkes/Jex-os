@@ -653,6 +653,18 @@ test-gfx:
 	elif [ $$status -eq 7 ]; then echo "  GFX SELFTEST FAIL (see log above)"; exit 1; \
 	else echo "  GFX SELFTEST HANG/CRASH (exit $$status, see log above)"; exit 1; fi
 
+# Host-side tests for libgfx.  No QEMU: the same surface code runs against
+# ordinary memory, with ASan/UBSan catching clipping and index mistakes.
+LIBGFX_TEST = $(BUILD)/test-libgfx
+
+test-libgfx:
+	$(Q)mkdir -p $(BUILD)
+	$(Q)$(HOSTCC) -std=gnu99 -O2 -Wall -Wextra -Werror \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		-Isrc/include tools/test_libgfx.c src/lib/libgfx.c \
+		src/lib/libgfx_widgets.c -o $(LIBGFX_TEST)
+	$(Q)$(LIBGFX_TEST)
+
 # Visual graphics boot: this one does open a QEMU window on purpose.
 # Use the module-free ISO plus a rootfs disk like the normal run target.
 # Embedding the 64 MB rootfs module in the CD image makes GRUB spend
