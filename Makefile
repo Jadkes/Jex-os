@@ -755,6 +755,21 @@ test-gfx-widgets:
 		$(BUILD)/gfx-widgets-active.ppm \
 		$(BUILD)/gfx-widgets-restored.ppm tools/check_libgfx_demo.py
 
+# End-to-end Phase-5 app check: boot the text shell, run `paint`, inject a
+# real mouse stroke, quit back to text, then run the widget-sharing `demo`
+# app and quit again.  Screendumps prove both the LFB rendering and the
+# text-mode restore.
+test-gfx-apps:
+	$(Q)rm -f $(BUILD)/run-jexos-gfx-apps.iso $(BUILD)/gfx-apps.img
+	$(Q)$(MAKE) FLAVOR=gfx-apps GRUB_TIMEOUT=0 \
+		$(BUILD)/run-jexos-gfx-apps.iso $(BUILD)/run-jexos-gfx-apps.img
+	$(Q)cp $(BUILD)/run-jexos-gfx-apps.img $(BUILD)/gfx-apps.img
+	$(Q)tools/gfx-apps-shot.sh \
+		$(BUILD)/run-jexos-gfx-apps.iso \
+		$(BUILD)/gfx-apps.img $(BUILD)/gfx-apps-serial.log \
+		$(BUILD)/gfx-apps-monitor.sock $(BUILD)/gfx-apps-paint.ppm \
+		$(BUILD)/gfx-apps-restored.ppm $(BUILD)/gfx-apps-demo.ppm
+
 # Headless PS/2 input check.  The gfx-input flavor dwells longer in LFB while
 # the host injects mouse motion and button clicks through QEMU's monitor.
 test-gfx-input:
@@ -852,6 +867,6 @@ help:
 
 -include $(DEPS)
 
-.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx test-gfx-runtime test-gfx-runtime-smp test-gfx-input test-gfx-widgets test-libgfx run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
+.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx test-gfx-runtime test-gfx-runtime-smp test-gfx-input test-gfx-widgets test-gfx-apps test-libgfx run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
 
 FORCE:
