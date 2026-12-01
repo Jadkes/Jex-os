@@ -160,7 +160,8 @@ boot, no `[GFX]` lines, `SELFTEST PASS`), `make all` (no new warnings;
 pre-existing `paging.c` strict-aliasing warnings still appear on a full
 rebuild), `make check-v3` (0 failures), `make test-libgfx` (`libgfx: PASS`),
 `make test-gfx-widgets` (`libgfx-demo: PASS`), `make test-gfx-apps`
-(`gfx-apps: PASS`), `make test-gfx-input` (`gfx-input: PASS`), and
+(`gfx-apps: PASS`), `make test-gfx-apps-smp` (`gfx-apps: PASS` on four
+CPUs), `make test-gfx-input` (`gfx-input: PASS`), and
 `make test-gfx-console`.
 (`gfx-console: PASS`, `gfx-console-help: PASS`). The latter types `help`,
 waits for the pager, decodes the screendump with the kernel's 8x16 font, and
@@ -183,6 +184,7 @@ Per-phase checks:
   VGA text shell, types `paint`, injects a real PS/2 stroke, verifies the
   paint and restored-text screendumps, quits through Escape, then launches
   `demo` and verifies the shared-widget gallery before quitting again.
+  `make test-gfx-apps-smp` reruns the round trip with `-smp 4`.
 - Phase 6: launch the ELF version the same way and confirm a deliberate
   fault in it does not take down the shell.
 
@@ -301,6 +303,16 @@ acknowledging the park, and restores the exact value on release. This keeps
 AP task switches and IPIs away from the window where the BSP's IDTR points at
 the real-mode IVT and paging is torn down. `make test-gfx-runtime-smp` runs
 the same round trip with `-smp 2`; both CPU counts pass headlessly.
+
+A four-CPU run later exposed a latent bug in that path:
+`lapic_send_fixed_ipi()` wrote the destination into `ICR_LOW`'s reserved bits
+instead of `ICR_HIGH`, so every park IPI went to whatever LAPIC the last
+INIT/STARTUP send had left in `ICR_HIGH`. With two CPUs that happened to be
+the target; with four the BSP spun forever waiting for APs that were never
+interrupted, wedging `gfx_mode_enter()` before the app started. The same
+misrouting silently starved TLB-shootdown IPIs. The destination now goes to
+`ICR[63:56]`, and `make test-gfx-apps-smp` runs the paint/demo round trip
+with `-smp 4`.
 
 ## Phase 3 — input
 
