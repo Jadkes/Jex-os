@@ -523,9 +523,14 @@ void task_switch_impl() {
                 }
 
                 /* Direct blocking switch: this IS the task's wait frame,
-                 * so halt here until a wake makes it runnable again. */
+                 * so halt here until a wake makes it runnable again.
+                 * hlt needs IF=1 to wake, but the lock must be re-taken
+                 * with interrupts masked: a tick landing between the
+                 * acquire and the scan below calls task_switch() on this
+                 * cpu and spins forever on the lock we already hold. */
                 __asm__ volatile("sti");
                 asm volatile("hlt");
+                __asm__ volatile("cli");
                 spin_lock(&tasklist_lock);
                 goto rescan;
             }
