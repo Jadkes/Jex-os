@@ -126,16 +126,18 @@ static inline void spin_lock_tracked(spinlock_t* l,
                                      uint32_t line)
 {
     while (__sync_lock_test_and_set(&l->locked, 1)) {
-        uint32_t spins = 0;
 #ifdef JEXOS_DEBUG
+        uint32_t spins = 0;
         spin_contend_once(l);
 #endif
         while (l->locked) {
             __asm__ volatile("pause");
-            if (SPIN_STUCK_LIMIT && ++spins >= SPIN_STUCK_LIMIT) {
+#ifdef JEXOS_DEBUG
+            if (++spins >= SPIN_STUCK_LIMIT) {
                 spin_stuck_report(l);
                 spins = 0;
             }
+#endif
         }
     }
     l->owner_file = file;
