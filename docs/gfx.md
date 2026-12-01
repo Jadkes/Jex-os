@@ -37,7 +37,7 @@ decision.
 | 2 | **Runtime VBE mode switch spike**: text → LFB → text round trip on the BSP | Headless screendump proves both modes; failed switch leaves text shell alive; APs parked around each BIOS call | done (1 and 2 CPUs) |
 | 3 | PS/2 mouse driver + input event queue | Pointer follows QEMU mouse, events reported on serial, clipped to screen | done (headless `test-gfx-input`) |
 | 4 | `libgfx`: core primitives, text, blit, offscreen buffer, then widgets | Documented API; host ASan/UBSan tests; headless widget-demo screendump | done |
-| 5 | App registry + first built-in apps, launched by name from the shell | Typing `paint` enters graphics and exit returns to the text shell with the prompt intact | planned |
+| 5 | App registry + first built-in apps, launched by name from the shell | Typing `paint` enters graphics and exit returns to the text shell with the prompt intact | done (headless `test-gfx-apps`) |
 | 6 | Ring-3 ELF apps: graphics/input syscalls + userspace lib + rootfs injection | An app built as ELF launches by name and uses the same lib; a crash does not kill the kernel | planned |
 | 7 | Decide whether graphics ever becomes the default boot | Explicit choice recorded here, no silent switch | open |
 
@@ -53,6 +53,7 @@ than silently reverting to a separate gfx flavor.
 | default / debug / test / boottime | `jexos*.bin` | none, VGA text stays | shell or selftest exit |
 | `gfx` | `jexos-gfx.bin` | Multiboot `VIDEO`, 640x480x32 | shell |
 | `gfx-test` | `jexos-gfx-test.bin` | same | `isa-debug-exit` after the pixel selftest |
+| `gfx-apps` | `jexos-gfx-apps.bin` | none at boot; per-command switch | text shell; `paint`/`demo` enter LFB and return |
 
 `src/arch/i386/boot.s` emits the multiboot header fields only under
 `JEXOS_GFX`. The normal test kernel's header flags are `0x00000003`; the
@@ -158,8 +159,9 @@ Regression checks after any graphics change: `make run-test` (normal text
 boot, no `[GFX]` lines, `SELFTEST PASS`), `make all` (no new warnings;
 pre-existing `paging.c` strict-aliasing warnings still appear on a full
 rebuild), `make check-v3` (0 failures), `make test-libgfx` (`libgfx: PASS`),
-`make test-gfx-widgets` (`libgfx-demo: PASS`), `make test-gfx-input`
-(`gfx-input: PASS`), and `make test-gfx-console`
+`make test-gfx-widgets` (`libgfx-demo: PASS`), `make test-gfx-apps`
+(`gfx-apps: PASS`), `make test-gfx-input` (`gfx-input: PASS`), and
+`make test-gfx-console`.
 (`gfx-console: PASS`, `gfx-console-help: PASS`). The latter types `help`,
 waits for the pager, decodes the screendump with the kernel's 8x16 font, and
 fails if scrolled lines are duplicated, overwritten, or left as ghosts.
@@ -177,8 +179,10 @@ Per-phase checks:
 - Phase 4: `make test-libgfx` runs clipping/primitive/widget tests under
   ASan and UBSan on the host; `make test-gfx-widgets` boots the real LFB and
   verifies a widget-demo screendump.
-- Phase 5: launch `paint` by name in headless QEMU, screendump, exit, and
-  confirm the text prompt returned.
+- Phase 5: `make test-gfx-apps` boots the `gfx-apps` flavor into the normal
+  VGA text shell, types `paint`, injects a real PS/2 stroke, verifies the
+  paint and restored-text screendumps, quits through Escape, then launches
+  `demo` and verifies the shared-widget gallery before quitting again.
 - Phase 6: launch the ELF version the same way and confirm a deliberate
   fault in it does not take down the shell.
 
@@ -414,16 +418,78 @@ typedef struct {
 } app_desc_t;
 ```
 
-- `src/apps/` holds app implementations; a registry in `src/apps/apps.c`
-  lists name → entry point.
-- `execute_command()` in `src/bin/shell.c` consults the registry before its
-  long `strcmp` chain. A matching name calls `gfx_mode_enter()` when
-  `needs_gfx`, runs the app, then calls `gfx_mode_leave()` and redraws the
-  prompt.
-- App exit restores the text shell even on error. The shell prints a short
-  exit status if nonzero.
-- First apps: `paint` (draw, erase, colour select, clear) and one small
-  second app that reuses widgets, so the toolkit is proven to be shared.
+`src/include/apps.h` declares the descriptor and the registry;
+`src/apps/apps.c` holds the static table (`paint`, `demo`). Apps are
+compiled only under `JEXOS_GFX`, so the text-only kernel pays nothing for
+the registry.
+
+`execute_command()` in `src/bin/shell.c` calls `shell_try_app()` after its
+built-in `strcmp` chain and before the "Unknown" branch. `app_lookup_line()`
+matches the first token, so `paint` and `paint foo` both resolve without
+changing the existing parser. `app_launch()` owns the mode transition:
+`gfx_mode_enter()` when `needs_gfx`, stale input is flushed so the launching
+Enter cannot press an app button, the entry point runs, then
+`gfx_mode_leave()` restores VGA text and the prompt even when the app
+returns an error. Serial markers (`APP launch`, `<APP> active`, `APP exit`)
+make the round trip observable headlessly.
+
+The `gfx-apps` flavor (`-DJEXOS_GFX -DJEXOS_GFX_APPS`, without
+`JEXOS_GFX_RUNTIME`) skips the boot-time `gfx_init()`, so the normal boot
+stays in VGA text with the shell until a command asks for graphics. The
+`demo` and `gfx-widgets` flavors still request the LFB at boot for their
+own selftests.
+
+**Applets.** `src/apps/paint.c` is the first app: a 64 px toolbar with eight
+colour swatches, Clear and Quit buttons, and a freehand canvas. Strokes are
+drawn incrementally with Bresenham instead of repainting the canvas, so the
+test proves input dispatch → incremental drawing → LFB. `src/apps/demo.c` is
+the second app and reuses the same widget set (window, buttons, focused text
+field, open menu) without touching paint code.
+
+**Pointer damage.** Both apps bracket every canvas repaint with
+`mouse_suspend()` / `mouse_resume()`, and `gfx_mode_leave()` suspends the
+pointer while the LFB is still mapped. Without this, the pixels saved under
+the pointer at its old position are written back after the app has already
+painted, leaving a stale patch. Movement and button state keep updating
+while suspended, so the pointer simply reappears at its current position on
+resume.
+
+**Scheduler fix exposed by Phase 5.** The original idle path called `hlt`
+inside an interrupt-nested `task_switch_impl`. Each timer tick then nested
+another switch frame, growing the kernel stack by `0x9C` per tick until the
+blocked task's saved context was corrupted and `iret` jumped through garbage
+(`CS=0x2cb4`, `IP=0`). The fix is twofold: an interrupt-driven switch with
+nothing runnable returns to the interrupted `hlt` instead of halting in the
+nested frame, and a scan that picks the already-running task continues on
+the live stack instead of reloading a saved `eip`/`esp` that may point into
+an interrupt frame which has since unwound.
+
+**Verification.**
+
+```
+make test-gfx-apps
+  gfx-apps: toolbar        ok (48, 56, 64)
+  gfx-apps: canvas         ok (255, 255, 255)
+  gfx-apps: swatch-red     ok (255, 0, 0)
+  gfx-apps: selection      ok (255, 255, 255)
+  gfx-apps: clear-face     ok (192, 192, 192)
+  gfx-apps: stroke-start   ok (255, 0, 0)
+  gfx-apps: stroke-mid     ok (255, 0, 0)
+  gfx-apps: off-stroke     ok (255, 255, 255)
+  gfx-apps: title-text     ok (181 pixels)
+  gfx-apps: paint PASS
+  gfx-text[restored]: PASS
+  gfx-apps: demo PASS
+  gfx-apps: PASS
+```
+
+`tools/gfx-apps-shot.sh` drives the round trip through the QEMU monitor. It
+walks the pointer home in `-127` single-packet steps before the stroke:
+QEMU caps a PS/2 delta at 127 and keeps the remainder pending, so a large
+negative move followed immediately by a positive one merges them and the
+positive part is swallowed by the clamp at the origin. The script also
+waits for the reported position after each step, so the stroke starts at a
+known `(100,100)` and `tools/check_gfx_apps.py` can check exact pixels.
 
 ## Phase 6 — ring-3 ELF apps
 
