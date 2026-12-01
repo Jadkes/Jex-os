@@ -28,8 +28,20 @@ uint8_t mouse_buttons(void);
  * Call after painting content, not before: the pointer saves the pixels
  * underneath so it can restore them on the next move.  Redrawing before the
  * app paints leaves a stale save buffer that later overwrites fresh content.
- * Safe to call from task context.
+ * Resumes pointer drawing if it was suspended.  Safe from task context.
  */
 void mouse_redraw(void);
+
+/**
+ * mouse_suspend - Restore the pointer and stop drawing it
+ *
+ * Apps call this before repainting their content so the saved background
+ * cannot be written back over fresh pixels.  Movement and button state keep
+ * updating, so mouse_suspend()/mouse_resume() can bracket any redraw.
+ */
+void mouse_suspend(void);
+
+/** Resume pointer drawing and re-save the background under it. */
+void mouse_resume(void);
 
 #endif /* MOUSE_H */

@@ -90,6 +90,9 @@ int gfx_mode_leave(void)
     if (!gfx_is_ready())
         return 0;
 
+    /* Drop the pointer's saved pixels while the LFB is still mapped. */
+    mouse_suspend();
+
     gfx_unmap();
     if (vbe_set_mode(VBE_MODE_TEXT) < 0) {
         pr_err("failed to restore text mode\n");

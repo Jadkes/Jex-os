@@ -82,6 +82,7 @@ static uint16_t pointer_y;
 static uint8_t pointer_buttons;
 static uint32_t pointer_placed;
 static uint32_t pointer_saved;
+static uint32_t pointer_suspended;
 static uint32_t pointer_backup[POINTER_W * POINTER_H];
 static spinlock_t pointer_lock = SPINLOCK_INIT;
 static int mouse_ready;
@@ -219,6 +220,7 @@ void mouse_redraw(void)
     uint32_t flags;
 
     spin_lock_irqsave(&pointer_lock, &flags);
+    pointer_suspended = 0;
     const gfx_info_t* info = gfx_get_info();
     if (!gfx_is_ready() || !info) {
         pointer_saved = 0;
@@ -229,6 +231,38 @@ void mouse_redraw(void)
             pointer_placed = 1;
         }
         mouse_paint_locked(info);
+    }
+    spin_unlock_irqrestore(&pointer_lock, flags);
+}
+
+void mouse_suspend(void)
+{
+    uint32_t flags;
+
+    spin_lock_irqsave(&pointer_lock, &flags);
+    const gfx_info_t* info = gfx_get_info();
+    if (pointer_saved && gfx_is_ready() && info)
+        mouse_restore_locked(info);
+    pointer_saved = 0;
+    pointer_suspended = 1;
+    spin_unlock_irqrestore(&pointer_lock, flags);
+}
+
+void mouse_resume(void)
+{
+    uint32_t flags;
+
+    spin_lock_irqsave(&pointer_lock, &flags);
+    pointer_suspended = 0;
+    const gfx_info_t* info = gfx_get_info();
+    if (gfx_is_ready() && info) {
+        if (!pointer_placed) {
+            pointer_x = info->width > POINTER_W ? (info->width - POINTER_W) / 2 : 0;
+            pointer_y = info->height > POINTER_H ? (info->height - POINTER_H) / 2 : 0;
+            pointer_placed = 1;
+        }
+        pointer_saved = 0;
+        mouse_draw_locked(info);
     }
     spin_unlock_irqrestore(&pointer_lock, flags);
 }
@@ -348,7 +382,7 @@ static void mouse_handle_packet(void)
     mouse_report_buttons(old_buttons, buttons, pointer_x, pointer_y);
 
     /* The spinlock is already held with IF clear by the IRQ path. */
-    if (gfx_is_ready() && info)
+    if (!pointer_suspended && gfx_is_ready() && info)
         mouse_draw_locked(info);
 }
 
