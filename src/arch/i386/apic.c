@@ -242,9 +242,15 @@ static void apic_wait_icr_idle(void)
 void lapic_send_fixed_ipi(uint8_t lapic_id, uint8_t vector)
 {
     apic_wait_icr_idle();
+
+    /* Destination goes in ICR[63:56] (the HIGH dword).  Writing it into
+     * the reserved bits of ICR_LOW left every IPI aimed at whatever the
+     * last INIT/STARTUP send happened to leave in ICR_HIGH. */
+    lapic_write(LAPIC_ICR_HIGH, (uint32_t)lapic_id << 24);
     lapic_write(LAPIC_ICR_LOW,
-                ((uint32_t)lapic_id << 24) | ICR_DEST_PHYSICAL |
-                ICR_FIXED | vector);
+                ICR_DEST_PHYSICAL | ICR_FIXED | vector);
+
+    apic_wait_icr_idle();
 }
 
 /* ── Per-CPU LAPIC timer ──────────────────────────────── */
