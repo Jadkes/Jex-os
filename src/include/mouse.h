@@ -13,6 +13,12 @@
 
 #include <stdint.h>
 
+/** Cursor shapes the framebuffer pointer can wear. */
+typedef enum {
+    MOUSE_CURSOR_ARROW = 0,
+    MOUSE_CURSOR_BRUSH,
+} mouse_cursor_t;
+
 /** True once the PS/2 auxiliary device answered its reset and streamed. */
 int mouse_is_ready(void);
 
@@ -43,5 +49,14 @@ void mouse_suspend(void);
 
 /** Resume pointer drawing and re-save the background under it. */
 void mouse_resume(void);
+
+/**
+ * mouse_set_cursor - Choose the pointer icon
+ *
+ * The pointer is repainted in place when it is visible.  Callers that bracket
+ * a redraw with mouse_suspend()/mouse_resume() can set the shape in between:
+ * the new icon is drawn on resume.  Unknown shapes are ignored.
+ */
+void mouse_set_cursor(mouse_cursor_t cursor);
 
 #endif /* MOUSE_H */

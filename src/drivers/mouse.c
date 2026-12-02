@@ -71,15 +71,62 @@
 #define PKT_Y_OVERFLOW         0x80u
 #define PKT_PACKET_SIZE        3u
 
-/* Pointer geometry; the outline is one pixel wide with a clear interior. */
+/* Pointer geometry.  Both icons share this box so the saved-background
+ * buffer and the clipping rules stay one size. */
 #define POINTER_W              12u
 #define POINTER_H              16u
+
+/*
+ * White outline over a black core: the outline separates the icon from dark
+ * pixels, the core separates it from light ones, so a single bitmap stays
+ * legible on the toolbar and on the white canvas.  'W' paints white, 'B'
+ * paints black, anything else leaves the saved pixel alone.
+ */
+static const char cursor_arrow[POINTER_H][POINTER_W + 1] = {
+    "W...........",
+    "WW..........",
+    "WBW.........",
+    "WBBW........",
+    "WBBBW.......",
+    "WBBBBW......",
+    "WBBBBBW.....",
+    "WBBBBBBW....",
+    "WBBBBBBBW...",
+    "WBBBBBBBBW..",
+    "WBBBBBBBBBW.",
+    "WBBBBBBW....",
+    "WBBW.BBW....",
+    "WBW...BBW...",
+    "WW....BBW...",
+    "W......WW...",
+};
+
+/* Brush: diamond bristle head at the hotspot with a thin pen handle. */
+static const char cursor_brush[POINTER_H][POINTER_W + 1] = {
+    "W...........",
+    "WW..........",
+    "WBW.........",
+    "WBBW........",
+    "WBBBW.......",
+    "WBBBBW......",
+    ".WBBW.......",
+    "..WW........",
+    "...WBW......",
+    "....WBW.....",
+    ".....WBW....",
+    "......WBW...",
+    ".......WBW..",
+    "........WBW.",
+    ".........WWW",
+    "............",
+};
 
 static uint8_t packet[PKT_PACKET_SIZE];
 static uint32_t packet_index;
 static uint16_t pointer_x;
 static uint16_t pointer_y;
 static uint8_t pointer_buttons;
+static mouse_cursor_t pointer_cursor;
 static uint32_t pointer_placed;
 static uint32_t pointer_saved;
 static uint32_t pointer_suspended;
@@ -174,7 +221,7 @@ static void mouse_restore_locked(const gfx_info_t* info)
 }
 
 /**
- * Save the pixels under the pointer and draw its outline at the current
+ * Save the pixels under the pointer and draw its icon at the current
  * position.  Caller holds pointer_lock.
  */
 static void mouse_draw_locked(const gfx_info_t* info)
@@ -188,7 +235,10 @@ static void mouse_draw_locked(const gfx_info_t* info)
     if (pointer_y > max_y)
         pointer_y = (uint16_t)max_y;
 
+    const char (*bitmap)[POINTER_W + 1] =
+        pointer_cursor == MOUSE_CURSOR_BRUSH ? cursor_brush : cursor_arrow;
     uint32_t white = gfx_rgb(255, 255, 255);
+    uint32_t black = gfx_rgb(0, 0, 0);
 
     for (uint32_t row = 0; row < POINTER_H; row++) {
         uint32_t screen_y = pointer_y + row;
@@ -199,10 +249,14 @@ static void mouse_draw_locked(const gfx_info_t* info)
             if (screen_x >= info->width)
                 continue;
             uint32_t index = row * POINTER_W + col;
-            pointer_backup[index] = info->lfb[screen_y * stride + screen_x];
-            if (row == 0 || row == POINTER_H - 1 ||
-                col == 0 || col == POINTER_W - 1)
-                info->lfb[screen_y * stride + screen_x] = white;
+            volatile uint32_t* pixel =
+                &info->lfb[screen_y * stride + screen_x];
+            pointer_backup[index] = *pixel;
+
+            if (bitmap[row][col] == 'W')
+                *pixel = white;
+            else if (bitmap[row][col] == 'B')
+                *pixel = black;
         }
     }
     pointer_saved = 1;
@@ -213,6 +267,23 @@ static void mouse_paint_locked(const gfx_info_t* info)
 {
     mouse_restore_locked(info);
     mouse_draw_locked(info);
+}
+
+void mouse_set_cursor(mouse_cursor_t cursor)
+{
+    uint32_t flags;
+
+    if (cursor != MOUSE_CURSOR_ARROW && cursor != MOUSE_CURSOR_BRUSH)
+        return;
+
+    spin_lock_irqsave(&pointer_lock, &flags);
+    if (cursor != pointer_cursor) {
+        pointer_cursor = cursor;
+        const gfx_info_t* info = gfx_get_info();
+        if (pointer_saved && !pointer_suspended && gfx_is_ready() && info)
+            mouse_paint_locked(info);
+    }
+    spin_unlock_irqrestore(&pointer_lock, flags);
 }
 
 void mouse_redraw(void)
