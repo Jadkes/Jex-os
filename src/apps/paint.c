@@ -55,6 +55,7 @@ typedef struct paint_state {
     int running;
     int clear_request;
     int drawing;
+    int left_down;
     int last_x;
     int last_y;
 } paint_state_t;
@@ -80,8 +81,10 @@ static int abs_i32(int value)
 static void paint_clear_action(lg_widget_t* widget)
 {
     paint_state_t* state = (paint_state_t*)widget->user;
-    if (state)
+    if (state) {
         state->clear_request = 1;
+        pr_serial("PAINT clear\n");
+    }
 }
 
 static void paint_quit_action(lg_widget_t* widget)
@@ -180,20 +183,25 @@ static void paint_redraw_toolbar(void)
     lg_ui_draw(&paint.ui, &paint.surface);
 }
 
-static void paint_handle_button(const input_event_t* event)
+static void paint_update_cursor(int y)
+{
+    mouse_set_cursor(y >= PAINT_CANVAS_TOP ? MOUSE_CURSOR_BRUSH
+                                           : MOUSE_CURSOR_ARROW);
+}
+
+static void paint_handle_button(const input_event_t* event, int pressed)
 {
     lg_event_t ui_event = { 0 };
-    ui_event.type = event->pressed ? LG_EVENT_POINTER_DOWN
-                                   : LG_EVENT_POINTER_UP;
+    ui_event.type = pressed ? LG_EVENT_POINTER_DOWN : LG_EVENT_POINTER_UP;
     ui_event.x = event->x;
     ui_event.y = event->y;
     ui_event.button = LG_BUTTON_LEFT;
-    ui_event.pressed = event->pressed;
+    ui_event.pressed = pressed;
 
     mouse_suspend();
     lg_ui_dispatch(&paint.ui, &paint.surface, &ui_event);
 
-    if (event->pressed) {
+    if (pressed) {
         pr_serial("PAINT down x=%d y=%d\n", event->x, event->y);
         int swatch = paint_swatch_at(event->x, event->y);
         if (swatch >= 0) {
@@ -220,6 +228,7 @@ static void paint_handle_button(const input_event_t* event)
         paint_redraw_toolbar();
     }
 
+    paint_update_cursor(event->y);
     mouse_resume();
 }
 
@@ -240,6 +249,7 @@ static void paint_handle_move(const input_event_t* event)
         paint.last_x = event->x;
         paint.last_y = event->y;
     }
+    paint_update_cursor(event->y);
     mouse_resume();
 }
 
@@ -281,9 +291,16 @@ static void paint_handle_event(const input_event_t* event)
 {
     if (event->type == INPUT_KEY) {
         paint_handle_key(event);
-    } else if (event->type == INPUT_MOUSE_BUTTON &&
-               (event->buttons & INPUT_BUTTON_LEFT || paint.drawing)) {
-        paint_handle_button(event);
+    } else if (event->type == INPUT_MOUSE_BUTTON) {
+        /* Button events carry the mask *after* the change, so a release has
+         * LEFT clear.  Comparing transitions keeps the pointer-up that the
+         * widget needs to activate a button, instead of dropping it when no
+         * stroke is in progress. */
+        int left = (event->buttons & INPUT_BUTTON_LEFT) != 0;
+        if (left != paint.left_down) {
+            paint.left_down = left;
+            paint_handle_button(event, left);
+        }
     } else if (event->type == INPUT_MOUSE_MOVE) {
         paint_handle_move(event);
     }
@@ -301,6 +318,7 @@ static int paint_run(int argc, char** argv)
     paint.running = 1;
     paint.clear_request = 0;
     paint.drawing = 0;
+    paint.left_down = 0;
     paint_select_color(0);
 
     lg_surface_init(&paint.surface, (void*)paint.info->lfb,
@@ -335,6 +353,10 @@ static int paint_run(int argc, char** argv)
     pr_serial("PAINT active\n");
     mouse_resume();
 
+    uint16_t pointer_y;
+    mouse_position(0, &pointer_y);
+    paint_update_cursor((int)pointer_y);
+
     while (paint.running) {
         input_event_t event;
         if (input_wait(&event) != 0)
@@ -352,6 +374,7 @@ static int paint_run(int argc, char** argv)
     }
 
     mouse_suspend();
+    mouse_set_cursor(MOUSE_CURSOR_ARROW);
     pr_serial("PAINT exit\n");
     return 0;
 }
