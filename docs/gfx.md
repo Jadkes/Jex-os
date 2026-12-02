@@ -328,8 +328,11 @@ keyboard path.
 - Packets are the standard 3-byte relative format. X/Y signs and overflow
   bits are decoded, Y is inverted for framebuffer rows, and the position is
   clipped to `width - POINTER_W` / `height - POINTER_H`. The pointer is a
-  12x16 one-pixel outline whose background pixels are saved before drawing
-  and restored before each move.
+  12x16 bitmap whose background pixels are saved before drawing and restored
+  before each move. Two icons share the box and the clipping rules: an arrow
+  and a brush. Both use a white outline over a black core, so the icon stays
+  legible on the dark toolbar and the white canvas without per-frame
+  background sampling; `mouse_set_cursor()` swaps them in place.
 - Keyboard press/release codes are submitted as `INPUT_KEY` events while the
   existing `keyboard_read()` ring buffer keeps feeding the shell
   unchanged. Controller protocol replies (`0xFA`, `0xAA`, `0xFE`) are
@@ -342,7 +345,8 @@ keyboard path.
 - `make test-gfx-input` boots the `gfx-input` flavor, which holds LFB for
   ten seconds while the host injects relative motion and button changes.
   The host reads the `INPUT mouse` coordinates from serial, screendumps
-  twice, and checks the new outline and the restored old outline with
+  twice, and verifies that the arrow's outline and core cells are painted
+  at the new position and absent from the old one with
   `tools/check_gfx_pointer.py`.
 
 ## Phase 4 — `libgfx`
@@ -454,9 +458,21 @@ own selftests.
 **Applets.** `src/apps/paint.c` is the first app: a 64 px toolbar with eight
 colour swatches, Clear and Quit buttons, and a freehand canvas. Strokes are
 drawn incrementally with Bresenham instead of repainting the canvas, so the
-test proves input dispatch → incremental drawing → LFB. `src/apps/demo.c` is
-the second app and reuses the same widget set (window, buttons, focused text
-field, open menu) without touching paint code.
+test proves input dispatch → incremental drawing → LFB. The pointer switches
+to the brush icon while it is over the canvas and returns to the arrow over
+the toolbar. `src/apps/demo.c` is the second app and reuses the same widget
+set (window, buttons, focused text field, open menu) without touching paint
+code.
+
+**Button releases.** The mouse driver reports each button event with the
+mask *after* the change, so a release carries `INPUT_BUTTON_LEFT` clear.
+Paint originally dispatched only events where that bit was set (or a stroke
+was active), which silently dropped every release over a toolbar button:
+`lg_ui_dispatch()` never received `LG_EVENT_POINTER_UP`, so Clear and Quit
+did nothing while demo's unconditional dispatch worked. Paint now tracks the
+left-button transition and forwards both edges, and `make test-gfx-apps`
+clicks Clear and Quit with the injected mouse instead of leaving through
+Escape.
 
 **Pointer damage.** Both apps bracket every canvas repaint with
 `mouse_suspend()` / `mouse_resume()`, and `gfx_mode_leave()` suspends the
@@ -490,6 +506,11 @@ make test-gfx-apps
   gfx-apps: off-stroke     ok (255, 255, 255)
   gfx-apps: title-text     ok (181 pixels)
   gfx-apps: paint PASS
+  gfx-apps: cleared-start  ok (255, 255, 255)
+  gfx-apps: cleared-mid    ok (255, 255, 255)
+  gfx-apps: canvas         ok (255, 255, 255)
+  gfx-apps: clear-face     ok (192, 192, 192)
+  gfx-apps: paint-cleared PASS
   gfx-text[restored]: PASS
   gfx-apps: demo PASS
   gfx-apps: PASS
@@ -502,6 +523,9 @@ negative move followed immediately by a positive one merges them and the
 positive part is swallowed by the clamp at the origin. The script also
 waits for the reported position after each step, so the stroke starts at a
 known `(100,100)` and `tools/check_gfx_apps.py` can check exact pixels.
+After the stroke it clicks Clear, verifies the canvas went white through a
+second screendump, then clicks Quit and verifies the text mode came back —
+so a dropped button release fails the suite instead of shipping silently.
 
 ## Phase 6 — ring-3 ELF apps
 
