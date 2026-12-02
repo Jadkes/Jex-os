@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Verify the PS/2 pointer in a QEMU screendump of the graphics selftest.
 
-The kernel draws a 12x16 white outline at the clipped pointer position.  This
-checks the outline corners, or that a previous position was restored when the
-``absent`` argument is given.
+The kernel draws a 12x16 bitmap at the clipped pointer position: a white
+outline over a black core so the icon stays visible on both light and dark
+content.  This checks that every bitmap cell is painted as specified, or that
+a previous position no longer shows the icon when the ``absent`` argument is
+given.
 """
 
 import os
@@ -15,6 +17,39 @@ from check_gfx_ppm import EXPECTED_HEIGHT, EXPECTED_WIDTH, close, pixel_at, read
 POINTER_W = 12
 POINTER_H = 16
 WHITE = (255, 255, 255)
+BLACK = (0, 0, 0)
+
+# Keep in sync with cursor_arrow in src/drivers/mouse.c.
+ARROW = [
+    "W...........",
+    "WW..........",
+    "WBW.........",
+    "WBBW........",
+    "WBBBW.......",
+    "WBBBBW......",
+    "WBBBBBW.....",
+    "WBBBBBBW....",
+    "WBBBBBBBW...",
+    "WBBBBBBBBW..",
+    "WBBBBBBBBBW.",
+    "WBBBBBBW....",
+    "WBBW.BBW....",
+    "WBW...BBW...",
+    "WW....BBW...",
+    "W......WW...",
+]
+
+
+def icon_matches(pixels, width, x, y):
+    """True when the arrow's white outline and black core are both present."""
+    for row, line in enumerate(ARROW):
+        for col, cell in enumerate(line):
+            actual = pixel_at(pixels, width, x + col, y + row)
+            if cell == "W" and not close(actual, WHITE):
+                return False
+            if cell == "B" and not close(actual, BLACK):
+                return False
+    return True
 
 
 def main():
@@ -35,29 +70,21 @@ def main():
         print(f"gfx-pointer: FAIL resolution {width}x{height}")
         return 1
 
-    corners = [
-        (x, y),
-        (x + POINTER_W - 1, y),
-        (x, y + POINTER_H - 1),
-        (x + POINTER_W - 1, y + POINTER_H - 1),
-    ]
-    if any(cx >= width or cy >= height for cx, cy in corners):
+    if x < 0 or y < 0 or x + POINTER_W > width or y + POINTER_H > height:
         print(f"gfx-pointer: FAIL pointer at ({x},{y}) outside framebuffer")
         return 1
 
-    white_corners = [close(pixel_at(pixels, width, cx, cy), WHITE)
-                     for cx, cy in corners]
     if mode == "present":
-        if all(white_corners):
-            print(f"gfx-pointer: outline at ({x},{y}) ok")
+        if icon_matches(pixels, width, x, y):
+            print(f"gfx-pointer: icon at ({x},{y}) ok")
             return 0
-        print(f"gfx-pointer: FAIL outline at ({x},{y}) got {white_corners}")
+        print(f"gfx-pointer: FAIL icon at ({x},{y}) missing or wrong")
         return 1
 
-    if not any(white_corners):
-        print(f"gfx-pointer: old outline at ({x},{y}) restored ok")
+    if not icon_matches(pixels, width, x, y):
+        print(f"gfx-pointer: old icon at ({x},{y}) restored ok")
         return 0
-    print(f"gfx-pointer: FAIL old outline at ({x},{y}) still drawn")
+    print(f"gfx-pointer: FAIL old icon at ({x},{y}) still drawn")
     return 1
 
 

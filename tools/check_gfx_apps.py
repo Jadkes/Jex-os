@@ -62,6 +62,18 @@ def check_paint(pixels):
     return failures
 
 
+def check_paint_cleared(pixels):
+    failures = 0
+    failures = check_point(pixels, WIDTH, "toolbar", 5, 5, TOOLBAR, failures)
+    failures = check_point(pixels, WIDTH, "cleared-start", 100, 100, WHITE,
+                           failures)
+    failures = check_point(pixels, WIDTH, "cleared-mid", 140, 130, WHITE,
+                           failures)
+    failures = check_point(pixels, WIDTH, "canvas", 320, 300, WHITE, failures)
+    failures = check_point(pixels, WIDTH, "clear-face", 400, 25, FACE, failures)
+    return failures
+
+
 def check_demo(pixels):
     failures = 0
     failures = check_point(pixels, WIDTH, "desktop", 20, 20, DESKTOP, failures)
@@ -85,9 +97,10 @@ def check_demo(pixels):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ("paint", "demo"):
-        print("usage: check_gfx_apps.py paint|demo <screendump.ppm>",
-              file=sys.stderr)
+    if len(sys.argv) != 3 or sys.argv[1] not in ("paint", "paint-cleared",
+                                                 "demo"):
+        print("usage: check_gfx_apps.py paint|paint-cleared|demo "
+              "<screendump.ppm>", file=sys.stderr)
         return 2
 
     mode, path = sys.argv[1], sys.argv[2]
@@ -96,7 +109,12 @@ def main():
         print(f"gfx-apps: FAIL {mode} resolution {width}x{height}")
         return 1
 
-    failures = check_paint(pixels) if mode == "paint" else check_demo(pixels)
+    if mode == "paint":
+        failures = check_paint(pixels)
+    elif mode == "paint-cleared":
+        failures = check_paint_cleared(pixels)
+    else:
+        failures = check_demo(pixels)
     if failures:
         print(f"gfx-apps: FAIL ({failures} check(s))")
         return 1

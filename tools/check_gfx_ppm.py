@@ -77,7 +77,10 @@ def main():
         ("red", 10, 10, (255, 0, 0)),
         ("green", third + 10, 10, (0, 255, 0)),
         ("blue", 2 * third + 10, 10, (0, 0, 255)),
-        ("white", width // 2, height // 2, (255, 255, 255)),
+        # The 16x16 white square is centred, and the 12x16 pointer is parked
+        # on top of it.  Sample the square's left edge instead of its middle,
+        # which the pointer's black core covers.
+        ("white", width // 2 - 8, height // 2, (255, 255, 255)),
     ]
 
     failures = 0

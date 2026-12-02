@@ -768,6 +768,7 @@ test-gfx-apps:
 		$(BUILD)/run-jexos-gfx-apps.iso \
 		$(BUILD)/gfx-apps.img $(BUILD)/gfx-apps-serial.log \
 		$(BUILD)/gfx-apps-monitor.sock $(BUILD)/gfx-apps-paint.ppm \
+		$(BUILD)/gfx-apps-cleared.ppm \
 		$(BUILD)/gfx-apps-restored.ppm $(BUILD)/gfx-apps-demo.ppm
 
 # Same app round trip on four CPUs, the count `make run` uses.  Launch parks
