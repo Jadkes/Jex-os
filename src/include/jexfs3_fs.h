@@ -154,15 +154,32 @@ int jexfs3_create_file(const char *path, uint32_t *inode_out);
 /**
  * jexfs3_unlink_file - remove a regular file.
  *
- * Frees the file's data and extent blocks and turns its directory entry
- * into a free entry, all in one journal transaction.  Directories are
- * rejected.
+ * On the last name this frees the file's data and extent blocks and turns
+ * the directory entry into a free entry, all in one journal transaction.
+ * While other hard links remain, only the link count falls and the data
+ * stays.  Directories are rejected.
  *
  * @param path Absolute path of the file to remove
  * @return 0 on success, -ENOENT when absent, -EISDIR for a directory,
  *         negative errno on other failures
  */
 int jexfs3_unlink_file(const char *path);
+
+/**
+ * jexfs3_link - add a second name for an existing regular file.
+ *
+ * The inode keeps its data and blocks; only the link count and the parent
+ * directory change, in one journal transaction.  Directories cannot be
+ * linked.  Both paths are resolved under the filesystem lock.
+ *
+ * @param target_path Absolute path of an existing regular file
+ * @param new_path Absolute path of the new name
+ * @return 0 on success, -EEXIST when the new name is taken, -ENOENT when
+ *         the target or a parent is missing, -EISDIR when the target is a
+ *         directory, -EMLINK when the count would overflow, -EROFS on a
+ *         read-only device, negative errno on other failures
+ */
+int jexfs3_link(const char *target_path, const char *new_path);
 
 /**
  * jexfs3_create_dir - create an empty directory.

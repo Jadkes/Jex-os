@@ -1125,6 +1125,41 @@ int jexfs3_unlink_file(const char *path)
     return rc;
 }
 
+/*
+ * jexfs3_link - give an existing regular file a second name.
+ *
+ * The target is resolved before the new parent, both under fs3_lock, so
+ * a concurrent rename cannot move either end between the two lookups.
+ */
+int jexfs3_link(const char *target_path, const char *new_path)
+{
+    char name[JEXFS3_NAME_MAX + 1];
+    struct jexfs3_write_io io;
+    uint32_t parent;
+    uint32_t target;
+    int rc;
+
+    if (!target_path || !new_path)
+        return -EINVAL;
+    if (!fs3_mounted)
+        return -ENODEV;
+    if (!fs3_dev.write_block)
+        return -EROFS;
+
+    mutex_lock(&fs3_lock);
+    rc = lookup_nolock(target_path, &target);
+    if (rc == 0)
+        rc = lookup_parent_nolock(new_path, &parent, name);
+    if (rc == 0) {
+        fs3_write_io(&io);
+        rc = jexfs3_image_link(&fs3_sb, &io, parent, name, target);
+        fs3_cache_valid = 0;
+        invalidate_ext_caches();
+    }
+    mutex_unlock(&fs3_lock);
+    return rc;
+}
+
 int jexfs3_create_dir(const char *path, uint32_t *inode_out)
 {
     char name[JEXFS3_NAME_MAX + 1];
