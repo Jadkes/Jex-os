@@ -54,6 +54,7 @@ static uint64_t data_blocks_used;
 static uint32_t extent_blocks_used;
 static uint32_t dirhash_blocks_used;
 static uint8_t *seen_inodes;
+static uint32_t *ref_counts;
 static uint8_t *used_blocks;
 
 static void report(const char *fmt, ...)
@@ -604,6 +605,25 @@ static int check_dirent(uint32_t dir_index, uint32_t parent_index,
     else
         snprintf(child_path, sizeof(child_path), "%s/%s", parent_path, name);
 
+    if (seen_inodes[de->inode / 8] & (1u << (de->inode % 8))) {
+        /* Directories have exactly one parent name and are walked once.
+         * A regular file may have several hard links; those share one
+         * inode and one copy of the data, so only the first name walks
+         * the extents and is compared to the source tree. */
+        if (expected == JEXFS3_DIRENT_DIR) {
+            report("%s: directory inode %u referenced twice", child_path,
+                   de->inode);
+            return -1;
+        }
+        ref_counts[de->inode]++;
+        if (ref_counts[de->inode] > 0xFFFFu) {
+            report("%s: inode %u has more than 65535 links", child_path,
+                   de->inode);
+            return -1;
+        }
+        return 0;
+    }
+
     int s = src_find(child_rel);
     if (s >= 0) {
         if (src[s].type != expected) {
@@ -622,11 +642,8 @@ static int check_dirent(uint32_t dir_index, uint32_t parent_index,
         return -1;
     }
 
-    if (seen_inodes[de->inode / 8] & (1u << (de->inode % 8))) {
-        report("%s: inode %u referenced twice", child_path, de->inode);
-        return -1;
-    }
     seen_inodes[de->inode / 8] |= (uint8_t)(1u << (de->inode % 8));
+    ref_counts[de->inode]++;
 
     if (expected == JEXFS3_DIRENT_DIR) {
         if (check_dir(de->inode, dir_index, &child, child_path, child_rel,
@@ -1073,8 +1090,9 @@ int main(int argc, char **argv)
     src[src_count - 1].seen = 1;
 
     seen_inodes = (uint8_t *)calloc((sb.inode_count + 7) / 8, 1);
+    ref_counts = (uint32_t *)calloc(sb.inode_count, sizeof(*ref_counts));
     used_blocks = (uint8_t *)calloc((total_blocks + 7) / 8, 1);
-    if (!seen_inodes || !used_blocks) {
+    if (!seen_inodes || !ref_counts || !used_blocks) {
         report("out of memory for bitmaps");
         goto done;
     }
@@ -1100,6 +1118,30 @@ int main(int argc, char **argv)
 
     if (check_dir(sb.root_inode, sb.root_inode, &root, "/", "", 0) != 0)
         goto done;
+
+    /* Link counts describe names, so compare them against the references
+     * the walk actually found.  A file needs one name per link; a
+     * directory has one parent name (none for the root). */
+    for (uint32_t i = 0; i < sb.inode_count; i++) {
+        if (!(img[(size_t)sb.inode_bitmap_start * JEXFS3_BLOCK_SIZE + i / 8]
+              & (1u << (i % 8))))
+            continue;
+
+        struct jexfs3_inode inode;
+        if (inode_read(i, &inode) != 0)
+            continue;
+        if ((inode.mode & JEXFS3_TYPE_MASK) == JEXFS3_TYPE_FILE) {
+            if (ref_counts[i] != inode.links)
+                report("inode %u: links %u, %u dirent(s)", i, inode.links,
+                       ref_counts[i]);
+        } else {
+            uint32_t want = i == sb.root_inode ? 0u : 1u;
+
+            if (ref_counts[i] != want)
+                report("inode %u: directory has %u parent name(s), "
+                       "expected %u", i, ref_counts[i], want);
+        }
+    }
 
     if (ib_bits != (uint32_t)(dirs_checked + files_checked)) {
         report("inode bitmap marks %u, expected %u", ib_bits,

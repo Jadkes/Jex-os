@@ -1268,10 +1268,11 @@ int jexfs3_readdir(uint32_t index, uint64_t *offset, char *name,
  *
  * Entry names, child inode numbers and dirent types are checked against
  * the child inode itself.  "." and ".." must be present and point where
- * the format says they do.
+ * the format says they do.  refs[] counts the non-dot names that reach
+ * each inode, which is what a regular file's link count must equal.
  */
 static int verify_dir_nolock(uint32_t index, const struct jexfs3_inode *inode,
-                             uint8_t *reachable)
+                             uint8_t *reachable, uint32_t *refs)
 {
     uint64_t cookie = 0;
     uint32_t subdirs = 0;
@@ -1310,8 +1311,15 @@ static int verify_dir_nolock(uint32_t index, const struct jexfs3_inode *inode,
             if (child_type != JEXFS3_TYPE_DIR)
                 return -EINVAL;
             has_dotdot = 1;
-        } else if (type == JEXFS3_DIRENT_DIR) {
-            subdirs++;
+        } else {
+            /* Every non-dot name is one reference to the child.  A file
+             * needs as many as its link count; a directory needs exactly
+             * one, its parent's entry. */
+            if (refs[child] == 0xFFFFFFFFu)
+                return -EINVAL;
+            refs[child]++;
+            if (type == JEXFS3_DIRENT_DIR)
+                subdirs++;
         }
 
         if (inode_used_nolock(child) != 1)
@@ -1329,15 +1337,21 @@ static int verify_dir_nolock(uint32_t index, const struct jexfs3_inode *inode,
 static int verify_nolock(void)
 {
     uint8_t *reachable;
+    uint32_t *refs;
     uint32_t bitmap_bytes;
     uint32_t index;
     int rc = 0;
 
     bitmap_bytes = (fs3_sb.inode_count + 7u) / 8u;
     reachable = (uint8_t *)kmalloc(bitmap_bytes);
-    if (!reachable)
+    refs = (uint32_t *)kmalloc((size_t)fs3_sb.inode_count * sizeof(*refs));
+    if (!reachable || !refs) {
+        kfree(reachable);
+        kfree(refs);
         return -ENOMEM;
+    }
     memset(reachable, 0, bitmap_bytes);
+    memset(refs, 0, (size_t)fs3_sb.inode_count * sizeof(*refs));
 
     if (inode_used_nolock(fs3_sb.root_inode) != 1) {
         rc = -EINVAL;
@@ -1422,30 +1436,52 @@ static int verify_nolock(void)
                     goto out;
                 }
             }
-            rc = verify_dir_nolock(index, &inode, reachable);
+            rc = verify_dir_nolock(index, &inode, reachable, refs);
             if (rc != 0)
                 goto out;
-        } else if (inode.links != 1) {
-            rc = -EINVAL;
-            goto out;
         }
     }
 
+    /* Link counts can only be compared after the whole tree is walked,
+     * because a name may live in a directory indexed later than the file
+     * it names.  A file needs one reference per link; a directory needs
+     * exactly one parent entry (none for the root). */
     for (index = 0; index < fs3_sb.inode_count; index++) {
+        struct jexfs3_inode inode;
         int used = inode_used_nolock(index);
 
         if (used < 0) {
             rc = used;
             goto out;
         }
-        if (used && !(reachable[index / 8u] & (1u << (index % 8u)))) {
+        if (!used)
+            continue;
+        if (!(reachable[index / 8u] & (1u << (index % 8u)))) {
             rc = -EINVAL;
             goto out;
+        }
+
+        rc = inode_read_nolock(index, &inode);
+        if (rc != 0)
+            goto out;
+        if ((inode.mode & JEXFS3_TYPE_MASK) == JEXFS3_TYPE_FILE) {
+            if (refs[index] != inode.links) {
+                rc = -EINVAL;
+                goto out;
+            }
+        } else {
+            uint32_t want = index == fs3_sb.root_inode ? 0u : 1u;
+
+            if (refs[index] != want) {
+                rc = -EINVAL;
+                goto out;
+            }
         }
     }
 
 out:
     kfree(reachable);
+    kfree(refs);
     return rc;
 }
 
