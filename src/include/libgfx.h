@@ -121,16 +121,20 @@ typedef enum {
     LG_EVENT_KEY,
 } lg_event_type_t;
 
-/* Keys that have no printable ASCII representation. */
+/* Keys that have no printable ASCII representation.  These values are the
+ * pseudo-ASCII codes the keyboard driver puts in input_event_t.key, so an
+ * event can be passed straight to libgfx without translation.  They used to
+ * be a separate, shifted numbering, which silently broke every arrow-key
+ * consumer (menu navigation, the music list). */
 #define LG_KEY_TAB        0x09
 #define LG_KEY_ENTER      0x0D
 #define LG_KEY_BACKSPACE  0x08
 #define LG_KEY_ESCAPE     0x1B
-#define LG_KEY_LEFT       0x81
-#define LG_KEY_RIGHT      0x82
-#define LG_KEY_UP         0x83
-#define LG_KEY_DOWN       0x84
-#define LG_KEY_HOME       0x85
+#define LG_KEY_UP         0x80
+#define LG_KEY_DOWN       0x81
+#define LG_KEY_LEFT       0x82
+#define LG_KEY_RIGHT      0x83
+#define LG_KEY_HOME       0x84
 #define LG_KEY_END        0x86
 #define LG_KEY_DELETE     0x87
 

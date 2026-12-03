@@ -15,6 +15,17 @@
  */
 
 #include "libgfx.h"
+#include "keyboard.h"
+
+/* Event keys are the keyboard driver's pseudo-ASCII codes.  Keep the two
+ * sets pinned together: a silent divergence here means arrows and Home/End
+ * reach widgets as unrelated keys. */
+_Static_assert(LG_KEY_UP == KEY_UP, "LG_KEY_UP must match the driver");
+_Static_assert(LG_KEY_DOWN == KEY_DOWN, "LG_KEY_DOWN must match the driver");
+_Static_assert(LG_KEY_LEFT == KEY_LEFT, "LG_KEY_LEFT must match the driver");
+_Static_assert(LG_KEY_RIGHT == KEY_RIGHT, "LG_KEY_RIGHT must match the driver");
+_Static_assert(LG_KEY_HOME == KEY_HOME, "LG_KEY_HOME must match the driver");
+_Static_assert(LG_KEY_END == KEY_END, "LG_KEY_END must match the driver");
 
 #define LG_MENU_ITEM_HEIGHT 18
 #define LG_MENU_MARKER_W    8
