@@ -64,6 +64,17 @@ int ac97_write(const void* data, uint32_t bytes);
 uint32_t ac97_buffered(void);
 
 /**
+ * @brief Drop all queued audio and halt the bus master.
+ *
+ * mp3_play_file() drains the ring on abort so consecutive files do not
+ * overlap, which makes Stop/Pause take up to the ring's ~0.37 s.  This
+ * kills that tail immediately; the next ac97_write() restarts the engine.
+ *
+ * @return 0 on success, -1 when no controller is present.
+ */
+int ac97_flush(void);
+
+/**
  * @brief Advance the descriptor list.  Call from the timer tick.
  *
  * Cheap no-op when no controller is present.

@@ -293,6 +293,34 @@ uint32_t ac97_buffered(void)
     return count;
 }
 
+int ac97_flush(void)
+{
+    uint32_t flags;
+
+    if (!ac97_ready)
+        return -1;
+
+    spin_lock_irqsave(&audio_lock, &flags);
+
+    /* RR halts the bus master and resets CIV/PIV/LVI, so dropping the
+     * software ring and the descriptor bookkeeping is enough to resume
+     * cleanly from slot 0 on the next tick.  The backend silences the
+     * remainder of its period with mixing off, so the tail is immediate
+     * rather than the ring's ~0.37 s. */
+    outb((uint16_t)(nabm_base + NABM_PO_CR), CR_RR);
+    dma_barrier();
+
+    ring_head = 0;
+    ring_tail = 0;
+    ring_count = 0;
+    last_civ = 0;
+    fill_idx = 0;
+    free_desc = BD_COUNT;
+
+    spin_unlock_irqrestore(&audio_lock, flags);
+    return 0;
+}
+
 void ac97_tick(void)
 {
     uint32_t flags;
