@@ -3,7 +3,7 @@
  * @brief Crash simulator for the JexFS v3 journal and file writer.
  *
  * Purpose: prove that a transaction is all-or-nothing without booting
- * QEMU.  Ten scenarios run:
+ * QEMU.  Eleven scenarios run:
  *
  *   1. A two-block superblock generation bump is logged, then copied back
  *      into a scratch image one byte-range at a time.  Replay must leave
@@ -37,6 +37,9 @@
  *  10. jexfs3_image_truncate_file() shortens a file through the same
  *      recomposition and replacement path.  Replay must leave the old
  *      file or the complete shortened one.
+ *  11. jexfs3_image_link() adds a second name and jexfs3_image_unlink_file()
+ *      removes one of two names.  Replay must leave the old name/count
+ *      pair or the new one, with the data untouched.
  *
  * All scenarios use the same journal and writer code the kernel uses,
  * so they test the real rules rather than a model of them.
@@ -508,6 +511,19 @@ static int read_file_meta(const uint8_t *img, uint32_t index,
         return -1;
     *size = inode.size;
     *crc = inode.data_crc;
+    return 0;
+}
+
+static int read_file_links(const uint8_t *img, uint32_t index,
+                           uint16_t *links)
+{
+    struct jexfs3_inode inode;
+
+    if (inode_at(img, index, &inode) != 0)
+        return -1;
+    if ((inode.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_FILE)
+        return -1;
+    *links = inode.links;
     return 0;
 }
 
@@ -1095,6 +1111,180 @@ static void check_unlink_case(uint32_t budget, uint32_t inode,
 }
 
 /*
+ * check_link_case - crash a link transaction at one write boundary.
+ *
+ * The old state has one name and a link count of one; the new state has
+ * two names and a count of two.  The data never changes, so a replay may
+ * leave either state but never a name whose count disagrees.
+ */
+static void check_link_case(uint32_t budget, uint32_t inode,
+                            const char *target, const char *link_name,
+                            uint64_t old_size, uint32_t old_crc,
+                            uint32_t *done_out)
+{
+    uint8_t *crash = (uint8_t *)malloc(image_size);
+    struct crash_call call;
+    struct jexfs3_write_io wio;
+    struct jexfs3_journal_io jio;
+    struct jexfs3_journal_info info;
+    uint32_t src;
+    uint32_t dst;
+    uint16_t links = 0;
+    uint64_t size = 0;
+    uint32_t crc = 0;
+    char path[1024];
+    int write_rc;
+    int replay_rc;
+    int data_ok;
+    int old_ok;
+    int new_ok;
+
+    if (!crash)
+        die("out of memory for a link crash image");
+    memcpy(crash, base, image_size);
+
+    call.img = crash;
+    call.budget = budget;
+    call.done = 0;
+
+    wio.read_block = crash_read_block;
+    wio.write_block = crash_write_limited;
+    wio.flush = crash_flush;
+    wio.alloc = crash_alloc;
+    wio.free = crash_free;
+    wio.ctx = &call;
+    write_rc = jexfs3_image_link(&sb, &wio, sb.root_inode, link_name, inode);
+    if (done_out)
+        *done_out = call.done;
+
+    jio.read_block = crash_read_block;
+    jio.write_block = crash_image_write;
+    jio.flush = crash_flush;
+    jio.ctx = &call;
+    replay_rc = jexfs3_journal_replay(&sb, &jio, &info);
+
+    src = find_dir_entry(crash, sb.root_inode, target);
+    dst = find_dir_entry(crash, sb.root_inode, link_name);
+    data_ok = src == inode && read_file_meta(crash, inode, &size, &crc) == 0 &&
+              size == old_size && crc == old_crc &&
+              read_file_links(crash, inode, &links) == 0;
+    old_ok = data_ok && dst == 0 && links == 1;
+    new_ok = data_ok && dst == inode && links == 2;
+
+    cases++;
+    if (replay_rc != 0) {
+        fprintf(stderr, "  FAIL link budget=%u: replay returned %d\n",
+                budget, replay_rc);
+        failures++;
+    } else if (!old_ok && !new_ok) {
+        fprintf(stderr, "  FAIL link budget=%u: name/count mismatch "
+                "(dst=%u links=%u)\n", budget, dst, links);
+        failures++;
+    } else if (write_rc == 0 && !new_ok) {
+        fprintf(stderr, "  FAIL link budget=%u: success left no new name\n",
+                budget);
+        failures++;
+    }
+
+    if (out_dir) {
+        snprintf(path, sizeof(path), "%s/link-%03d-%05u.img",
+                 out_dir, cases, budget);
+        write_image(path, crash);
+    }
+    printf("  link budget %6u: %s%s\n", budget,
+           dst ? "second name present" : "one name",
+           write_rc == 0 ? " (complete)" : "");
+    free(crash);
+}
+
+/*
+ * check_drop_link_case - crash an unlink that removes one of two names.
+ *
+ * The old state has both names and a count of two; the new state keeps
+ * the surviving name and drops the count to one.  The file's data and
+ * inode must survive either outcome.
+ */
+static void check_drop_link_case(uint32_t budget, uint32_t inode,
+                                 const char *drop_name, const char *keep_name,
+                                 uint64_t file_size, uint32_t file_crc,
+                                 uint32_t *done_out)
+{
+    uint8_t *crash = (uint8_t *)malloc(image_size);
+    struct crash_call call;
+    struct jexfs3_write_io wio;
+    struct jexfs3_journal_io jio;
+    struct jexfs3_journal_info info;
+    uint32_t keep;
+    uint32_t drop;
+    uint16_t links = 0;
+    uint64_t size = 0;
+    uint32_t crc = 0;
+    char path[1024];
+    int write_rc;
+    int replay_rc;
+    int data_ok;
+    int old_ok;
+    int new_ok;
+
+    if (!crash)
+        die("out of memory for an unlink crash image");
+    memcpy(crash, base, image_size);
+
+    call.img = crash;
+    call.budget = budget;
+    call.done = 0;
+
+    wio.read_block = crash_read_block;
+    wio.write_block = crash_write_limited;
+    wio.flush = crash_flush;
+    wio.alloc = crash_alloc;
+    wio.free = crash_free;
+    wio.ctx = &call;
+    write_rc = jexfs3_image_unlink_file(&sb, &wio, sb.root_inode, drop_name);
+    if (done_out)
+        *done_out = call.done;
+
+    jio.read_block = crash_read_block;
+    jio.write_block = crash_image_write;
+    jio.flush = crash_flush;
+    jio.ctx = &call;
+    replay_rc = jexfs3_journal_replay(&sb, &jio, &info);
+
+    keep = find_dir_entry(crash, sb.root_inode, keep_name);
+    drop = find_dir_entry(crash, sb.root_inode, drop_name);
+    data_ok = keep == inode && read_file_meta(crash, inode, &size, &crc) == 0 &&
+              size == file_size && crc == file_crc &&
+              read_file_links(crash, inode, &links) == 0;
+    old_ok = data_ok && drop == inode && links == 2;
+    new_ok = data_ok && drop == 0 && links == 1;
+
+    cases++;
+    if (replay_rc != 0) {
+        fprintf(stderr, "  FAIL drop-link budget=%u: replay returned %d\n",
+                budget, replay_rc);
+        failures++;
+    } else if (!old_ok && !new_ok) {
+        fprintf(stderr, "  FAIL drop-link budget=%u: name/count mismatch "
+                "(drop=%u links=%u)\n", budget, drop, links);
+        failures++;
+    } else if (write_rc == 0 && !new_ok) {
+        fprintf(stderr, "  FAIL drop-link budget=%u: success kept the name\n",
+                budget);
+        failures++;
+    }
+
+    if (out_dir) {
+        snprintf(path, sizeof(path), "%s/drop-%03d-%05u.img",
+                 out_dir, cases, budget);
+        write_image(path, crash);
+    }
+    printf("  drop-link budget %6u: %s%s\n", budget,
+           drop ? "two names" : "one name",
+           write_rc == 0 ? " (complete)" : "");
+    free(crash);
+}
+
+/*
  * Directory crash scenarios: mkdir allocates one data block holding "."
  * and ".." plus an inode and an entry; rmdir releases them.  Replay must
  * leave the entry absent or the complete directory, and the host verifier
@@ -1579,8 +1769,71 @@ int main(int argc, char **argv)
     }
 
     /*
-     * Fourth scenario: offset writes.  Append to hello.txt, then replace
-     * a range in the middle of data.bin.  The writer recomposes the file
+     * Hard-link scenario: a link adds a second dirent and raises the
+     * target's count; removing one of two names drops the count without
+     * touching the data.  Every crash budget must replay to the old or
+     * the new name/count pair.
+     */
+    {
+        uint32_t inode = find_file_inode(base, "hello.txt");
+        uint64_t size;
+        uint32_t crc;
+        uint32_t total = 0;
+        uint16_t links = 0;
+
+        if (inode == 0 || read_file_meta(base, inode, &size, &crc) != 0)
+            die("link test file not found in the image");
+
+        printf("j3crash: link path, hello.txt inode %u -> hello.link\n",
+               inode);
+        check_link_case(UINT32_MAX, inode, "hello.txt", "hello.link", size,
+                        crc, &total);
+        printf("j3crash: link path uses %u block writes\n", total);
+        for (uint32_t n = 0; n < total; n++)
+            check_link_case(n, inode, "hello.txt", "hello.link", size, crc,
+                            NULL);
+
+        /* Build the two-name image once, then crash the unlink that drops
+         * one name.  The read helpers use the global base, so swap it for
+         * the duration of the loop. */
+        uint8_t *two_link = (uint8_t *)malloc(image_size);
+        uint8_t *saved_base = base;
+        struct crash_call call;
+        struct jexfs3_write_io wio;
+
+        if (!two_link)
+            die("out of memory for the two-link image");
+        memcpy(two_link, base, image_size);
+        call.img = two_link;
+        call.budget = UINT32_MAX;
+        call.done = 0;
+        wio.read_block = crash_read_block;
+        wio.write_block = crash_write_limited;
+        wio.flush = crash_flush;
+        wio.alloc = crash_alloc;
+        wio.free = crash_free;
+        wio.ctx = &call;
+        if (jexfs3_image_link(&sb, &wio, sb.root_inode, "hello.link",
+                              inode) != 0 || call.done == 0)
+            die("cannot build the two-link image");
+        if (read_file_links(two_link, inode, &links) != 0 || links != 2)
+            die("two-link image has the wrong link count");
+
+        base = two_link;
+        total = 0;
+        printf("j3crash: drop-link path, unlink hello.link of two names\n");
+        check_drop_link_case(UINT32_MAX, inode, "hello.link", "hello.txt",
+                             size, crc, &total);
+        printf("j3crash: drop-link path uses %u block writes\n", total);
+        for (uint32_t n = 0; n < total; n++)
+            check_drop_link_case(n, inode, "hello.link", "hello.txt", size,
+                                 crc, NULL);
+        base = saved_base;
+        free(two_link);
+    }
+
+    /*
+     * Fourth scenario: offset writes.  Append to hello.txt, then replace     * a range in the middle of data.bin.  The writer recomposes the file
      * and runs the replacement path, so every crash budget must still
      * replay to the old file or the complete new one.
      */
