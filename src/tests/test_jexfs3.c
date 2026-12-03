@@ -1008,6 +1008,147 @@ static void test_jexfs3_create_unlink(void)
 }
 
 /*
+ * Hard links: a second name shares the inode and the data.  Unlinking one
+ * name leaves the file readable through the others; only the last unlink
+ * frees it.  The counts and the data must survive a remount, and verify
+ * must accept the shared inode.
+ */
+static void test_jexfs3_link(void)
+{
+    struct memory_image mem;
+    struct jexfs3_device dev;
+    uint32_t inode;
+    uint32_t other;
+    uint8_t readback[64];
+
+    if (load_journal_image() != 0) {
+        test_skip("jexfs3_link (no image in this flavor)");
+        return;
+    }
+
+    mem.base = journal_image;
+    mem.blocks = V3_JOURNAL_IMAGE_BLOCKS;
+    dev = (struct jexfs3_device){
+        .read_block = memory_read_block,
+        .write_block = memory_write_block,
+        .flush = memory_flush,
+        .ctx = &mem,
+        .media_bytes = V3_JOURNAL_IMAGE_BYTES,
+    };
+
+    TEST_ASSERT(jexfs3_mount(&dev) == 0, "link test mount failed");
+    TEST_ASSERT(jexfs3_verify() == 0, "initial verify failed");
+    TEST_ASSERT(jexfs3_lookup("/hello.txt", &inode) == 0,
+                "link source is missing");
+
+    TEST_ASSERT(jexfs3_link("/hello.txt", "/hello.link") == 0,
+                "hard link failed");
+    TEST_ASSERT(jexfs3_lookup("/hello.link", &other) == 0,
+                "the new name does not resolve");
+    TEST_ASSERT(other == inode, "the hard link has a different inode");
+    TEST_ASSERT(root_has_name("hello.link"),
+                "the new name is missing from readdir");
+    TEST_ASSERT(jexfs3_verify() == 0, "verify failed after link");
+
+    /* A link into a subdirectory shares the same inode and data. */
+    TEST_ASSERT(jexfs3_link("/hello.txt", "/growth/hello.link") == 0,
+                "cross-directory link failed");
+    TEST_ASSERT(jexfs3_lookup("/growth/hello.link", &other) == 0 &&
+                other == inode,
+                "cross-directory link resolved differently");
+    TEST_ASSERT(jexfs3_verify() == 0, "verify failed after cross-dir link");
+
+    /* Rejections: taken name, missing pieces, a directory, a dot name. */
+    TEST_ASSERT(jexfs3_link("/hello.txt", "/hello.txt") == -EEXIST,
+                "linking onto an existing name succeeded");
+    TEST_ASSERT(jexfs3_link("/hello.txt", "/nodir/x") == -ENOENT,
+                "linking below a missing directory succeeded");
+    TEST_ASSERT(jexfs3_link("/missing", "/x") == -ENOENT,
+                "linking a missing target succeeded");
+    TEST_ASSERT(jexfs3_link("/growth", "/growth2") == -EISDIR,
+                "a directory was linked");
+    TEST_ASSERT(jexfs3_link("/hello.txt", "/.") == -EINVAL,
+                "linking under '.' succeeded");
+
+    /* Both names read the same bytes, and a write through the inode is
+     * visible through every name. */
+    memset(readback, 0, sizeof(readback));
+    TEST_ASSERT(jexfs3_read_file(other, readback, 13, 0) == 13,
+                "linked name read was short");
+    TEST_ASSERT(memcmp(readback, "hello jexfs3\n", 13) == 0,
+                "linked name read the wrong bytes");
+    fill_payload(write_payload, 1234, 0x55);
+    TEST_ASSERT(jexfs3_replace_file(inode, write_payload, 1234) == 0,
+                "writing through a linked inode failed");
+    memset(readback, 0, sizeof(readback));
+    TEST_ASSERT(jexfs3_read_file(other, readback, sizeof(readback), 0) ==
+                (int)sizeof(readback),
+                "the other name did not see the write");
+    TEST_ASSERT(memcmp(readback, write_payload, sizeof(readback)) == 0,
+                "the other name read stale bytes");
+    TEST_ASSERT(jexfs3_verify() == 0, "verify failed after linked write");
+
+    /* One name removed: the inode, its data and the other names stay. */
+    TEST_ASSERT(jexfs3_unlink_file("/hello.link") == 0,
+                "unlinking one name failed");
+    TEST_ASSERT(jexfs3_lookup("/hello.link", &other) == -ENOENT,
+                "the removed name still resolves");
+    TEST_ASSERT(jexfs3_lookup("/hello.txt", &other) == 0 && other == inode,
+                "the surviving name changed inode");
+    TEST_ASSERT(jexfs3_read_file(other, readback, sizeof(readback), 0) ==
+                (int)sizeof(readback),
+                "the data vanished with one name left");
+    TEST_ASSERT(jexfs3_verify() == 0,
+                "verify failed after removing one name");
+    jexfs3_unmount();
+
+    TEST_ASSERT(jexfs3_mount(&dev) == 0, "remount after link failed");
+    TEST_ASSERT(jexfs3_verify() == 0, "verify after link remount failed");
+    TEST_ASSERT(jexfs3_lookup("/hello.txt", &other) == 0 && other == inode,
+                "the surviving name changed inode across a remount");
+    TEST_ASSERT(jexfs3_lookup("/growth/hello.link", &other) == 0 &&
+                other == inode,
+                "the subdirectory link did not survive the remount");
+    TEST_ASSERT(jexfs3_read_file(other, readback, sizeof(readback), 0) ==
+                (int)sizeof(readback),
+                "the shared data did not survive the remount");
+
+    /* Remove the second name: the subdirectory name keeps the file. */
+    TEST_ASSERT(jexfs3_unlink_file("/hello.txt") == 0,
+                "unlinking the second name failed");
+    TEST_ASSERT(jexfs3_lookup("/growth/hello.link", &other) == 0 &&
+                other == inode,
+                "the last-but-one name was lost");
+    TEST_ASSERT(jexfs3_read_file(other, readback, sizeof(readback), 0) ==
+                (int)sizeof(readback),
+                "the data was freed before the last name");
+    TEST_ASSERT(jexfs3_verify() == 0,
+                "verify failed with one name remaining");
+
+    /* The last name: the file and its blocks must go, and a remount must
+     * see a clean, empty slot rather than a dangling inode. */
+    TEST_ASSERT(jexfs3_unlink_file("/growth/hello.link") == 0,
+                "unlinking the last name failed");
+    TEST_ASSERT(jexfs3_lookup("/growth/hello.link", &other) == -ENOENT,
+                "the last name still resolves");
+    TEST_ASSERT(jexfs3_verify() == 0, "verify failed after the last unlink");
+    jexfs3_unmount();
+
+    TEST_ASSERT(jexfs3_mount(&dev) == 0, "final remount failed");
+    TEST_ASSERT(jexfs3_verify() == 0, "final verify failed");
+    TEST_ASSERT(jexfs3_lookup("/growth/hello.link", &other) == -ENOENT,
+                "the last name came back after a remount");
+    jexfs3_unmount();
+
+    dev.write_block = NULL;
+    dev.flush = NULL;
+    TEST_ASSERT(jexfs3_mount(&dev) == 0, "read-only link mount failed");
+    TEST_ASSERT(jexfs3_link("/hello.txt", "/ro.link") == -EROFS,
+                "a read-only device accepted a link");
+    jexfs3_unmount();
+}
+
+/*
  * Directory lifecycle: creation writes "." and "..", raises the parent's
  * link count and survives a remount; removal refuses a non-empty
  * directory and returns the block and inode.
@@ -1411,6 +1552,9 @@ void register_jexfs3_tests(void)
     test_register("jexfs3_create_unlink",
                   "create, write and unlink files across a remount",
                   test_jexfs3_create_unlink);
+    test_register("jexfs3_link",
+                  "share one inode across names and free it on the last unlink",
+                  test_jexfs3_link);
     test_register("jexfs3_mkdir_rmdir",
                   "create and remove directories, refuse a non-empty one",
                   test_jexfs3_mkdir_rmdir);
