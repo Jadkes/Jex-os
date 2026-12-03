@@ -26,6 +26,7 @@
 static const app_desc_t* const app_table[] = {
     &paint_app,
     &demo_app,
+    &music_app,
 };
 
 #define APP_COUNT ((int)(sizeof(app_table) / sizeof(app_table[0])))

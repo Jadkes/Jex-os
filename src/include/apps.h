@@ -49,6 +49,7 @@ const app_desc_t* app_at(int index);
 
 extern const app_desc_t paint_app;
 extern const app_desc_t demo_app;
+extern const app_desc_t music_app;
 
 #endif /* JEXOS_GFX */
 

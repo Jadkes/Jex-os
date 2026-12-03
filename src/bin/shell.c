@@ -133,7 +133,7 @@ static char tab_name_buf[32][256];
  */
 static const char* shell_commands[] = {
     "help", "ls", "cd", "pwd", "touch", "mkdir", "vix", "cat", "cp", "mv", "rm",
-    "mkcode", "tcc", "cc", "free", "netlog", "net", "ping", "loopback", "dns", "arp", "route", "tcpdump", "nicregs", "fetch", "serve", "dhcp",     "history", "top", "cpuinfo", "sleep", "spin", "reboot","shutdown", "clear", "music", "dump", "bt", "backtrace", "runtests", "heapcheck", "stackcheck", "ftrace", "sym", "lockdep", NULL
+    "mkcode", "tcc", "cc", "free", "netlog", "net", "ping", "loopback", "dns", "arp", "route", "tcpdump", "nicregs", "fetch", "serve", "dhcp",     "history", "top", "cpuinfo", "sleep", "spin", "reboot","shutdown", "clear", "tune", "dump", "bt", "backtrace", "runtests", "heapcheck", "stackcheck", "ftrace", "sym", "lockdep", NULL
 };
 
 /**
@@ -1055,7 +1055,7 @@ void help_command() {
     more_prompt(&hlp_line);
     terminal_writestring("  shutdown  - Power off JexOS\n");
     more_prompt(&hlp_line);
-    terminal_writestring("  music     - Start Jexos Tune\n");
+    terminal_writestring("  tune      - Play the four-note JexOS jingle\n");
     more_prompt(&hlp_line);
     terminal_writestring("  sndtest   - Play a 4-note arpeggio through AC'97\n");
     more_prompt(&hlp_line);
@@ -1099,6 +1099,8 @@ void help_command() {
     terminal_writestring("  paint      - Mouse painting with colour swatches\n");
     more_prompt(&hlp_line);
     terminal_writestring("  demo       - Widget gallery shared with paint\n");
+    more_prompt(&hlp_line);
+    terminal_writestring("  music      - MP3 player with track list and seek\n");
 #endif
 }
 
@@ -1587,7 +1589,7 @@ void execute_command() {
         } else terminal_writestring("File not found.\n");
     }
     else if (strncmp(shell_buffer, "vix ", 4) == 0) start_editor(shell_buffer + 4);
-    else if (strcmp(shell_buffer, "music") == 0) play_tune();
+    else if (strcmp(shell_buffer, "tune") == 0) play_tune();
     else if (strcmp(shell_buffer, "sndtest") == 0) {
         if (!ac97_present()) {
             terminal_writestring("No AC'97 audio device (run with the QEMU AC97 device).\n");
