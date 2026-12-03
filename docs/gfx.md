@@ -435,7 +435,7 @@ typedef struct {
 ```
 
 `src/include/apps.h` declares the descriptor and the registry;
-`src/apps/apps.c` holds the static table (`paint`, `demo`). Apps are
+`src/apps/apps.c` holds the static table (`paint`, `demo`, `music`). Apps are
 compiled only under `JEXOS_GFX`, so the text-only kernel pays nothing for
 the registry.
 
@@ -482,6 +482,58 @@ painted, leaving a stale patch. Movement and button state keep updating
 while suspended, so the pointer simply reappears at its current position on
 resume.
 
+**Name collisions.** `shell_try_app()` sits *after* the built-in `strcmp`
+chain, so an app whose name is also a built-in never launches. That is
+exactly what happened when the player took the name `music`: the shell
+matched its old four-note jingle first and the app looked like a no-op. The
+jingle is now `tune`, and `music` belongs to the player.
+
+**MP3 player.** `src/apps/music.c` is the third app and deliberately stresses
+the whole stack at once. `jexfs_readdir()` enumerates the root, the list is
+sorted by name in the app so image build order cannot move a row, and
+selecting a track hands it to `src/drivers/player.c`. The transport runs in
+its own kernel task, requested on CPU 1 with `kernel_fork_on(..., 1)`, so on
+an SMP machine CPU 1 decodes while the UI on CPU 0 keeps drawing; on a
+single-CPU machine the fork falls back to load placement and the two tasks
+time-share. `PLAYER decode cpu=` in the boot log records where it actually
+landed, so the test can assert `1` for SMP and `0` for the fallback.
+
+The decoder blocks for real time and needs ~24 KB of stack, which is why it
+does not run on the shell task. The player bridges the existing blocking
+`mp3_decode_file()` with a shared control block, a PCM sink that publishes
+position, and a per-frame stop callback: pause is a sleep loop inside that
+callback, and stop/seek abort the decode with `-EINTR`. Seek is a byte-offset
+restart through `fs_seek` (`mp3_decode_file_at()`), so a jump costs one
+decoder resync instead of decoding the whole prefix. `ac97_flush()` halts
+the bus master and drops the software ring, making stop/pause/seek immediate
+instead of draining the queued tail. Duration is estimated from the file
+size and the 96 kbit/s image bitrate; a true frame scan is deferred.
+
+`make test-gfx-music` boots the `gfx-apps` flavor with `-device AC97` and a
+null backend (`out.mixing-engine=off`, so the voice still advances at the
+programmed rate), types `music`, clicks the first row (proving the list
+hit-test), walks down with the arrow keys to the four-second `test.mp3`,
+plays it, seeks by clicking the bar, pauses, resumes, stops and quits. The
+row is read from the app's own sorted track list rather than assumed, so a
+new file in `rootfs/` does not move the target. The long real tracks are
+skipped on purpose: playback is paced by the ring, so a four-minute song
+would make the test take four minutes. Serial markers gate every step, and
+`tools/check_music.py` verifies the list field, the selected-row highlight,
+the panel, and that the progress fill is present after the seek and gone
+after stop. `make test-gfx-music-smp` reruns it on two CPUs.
+
+**Input bugs the player exposed.** Pressing and releasing Shift inside the
+app left the shell in uppercase: the keyboard driver dropped `0xAA` as the
+controller's self-test reply, but `0xAA` is also the left-Shift break code,
+so `shift_held` never cleared. The filter now drops only replies that cannot
+be scancodes (`0xFA`, `0xFE`, `0x00`). The same pass found the libgfx key
+constants on a shifted numbering of their own (`LG_KEY_UP 0x83` where the
+driver sends `KEY_UP 0x80`), which had silently broken arrow navigation in
+menus and the track list. The constants now mirror `keyboard.h`, and
+`libgfx_widgets.c` static-asserts the match. The harness now presses and
+releases Shift before quitting and then relaunches the player from the
+shell, so a latched modifier fails the run instead of shipping.
+
 **Scheduler fix exposed by Phase 5.** The original idle path called `hlt`
 inside an interrupt-nested `task_switch_impl`. Each timer tick then nested
 another switch frame, growing the kernel stack by `0x9C` per tick until the
@@ -514,6 +566,15 @@ make test-gfx-apps
   gfx-text[restored]: PASS
   gfx-apps: demo PASS
   gfx-apps: PASS
+
+make test-gfx-music
+  music: header         ok (64, 80, 96)
+  music: selection      ok (0, 0, 128)
+  music: progress       ok (3080 pixels)
+  music: paused PASS
+  music: progress       ok (0 pixels)
+  music: stopped PASS
+  music: PASS
 ```
 
 `tools/gfx-apps-shot.sh` drives the round trip through the QEMU monitor. It
