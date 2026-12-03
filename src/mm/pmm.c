@@ -150,8 +150,8 @@ static int bitmap_first_free_contiguous(uint32_t count) {
  * @brief Initialize the PMM using Multiboot memory information.
  * 
  * Marks all memory as reserved initially, then frees regions reported
- * as 'Available' by the BIOS/Bootloader. Finally, re-reserves the first 2MB 
- * to protect the kernel and BIOS structures.
+ * as 'Available' by the BIOS/Bootloader. Finally, re-reserves the IVT,
+ * BIOS structures and the whole loaded kernel image.
  * 
  * @param mboot_info Pointer to Multiboot structure.
  */
@@ -226,11 +226,22 @@ void pmm_init(multiboot_info_t* mboot_info) {
 
     /**
      * @brief Kernel Reservation.
-     * We reserve the first 2MB to protect the Interrupt Vector Table (IVT),
-     * BIOS data, and the kernel's own executable code and initial data structures.
+     *
+     * Reserve from the IVT through the end of the loaded kernel image.
+     * The 2 MiB floor protects the IVT, BIOS data and the low structures,
+     * but the image itself is what actually matters: once .bss (which
+     * holds the PMM bitmap and the boot stack) crosses 2 MiB, a fixed
+     * 2 MiB reservation leaves the tail frames free.  The page-table
+     * allocator then hands those frames out and zeroes the live kernel
+     * stack, which reads as a wild jump out of init_paging().
      */
-    int kernel_pages = (2 * 1024 * 1024) / BLOCK_SIZE;
-    for (int i = 0; i < kernel_pages; i++) {
+    uint32_t kernel_end_frame =
+        ((uint32_t)_kernel_image_end + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    uint32_t reserve_frames = (2u * 1024u * 1024u) / BLOCK_SIZE;
+    if (kernel_end_frame > reserve_frames)
+        reserve_frames = kernel_end_frame;
+
+    for (uint32_t i = 0; i < reserve_frames; i++) {
         if (!bitmap_test(i)) {
             bitmap_set(i);
             used_blocks++;
