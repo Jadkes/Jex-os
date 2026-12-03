@@ -1231,6 +1231,48 @@ static int adjust_dir_links(struct write_state *st, uint32_t dir_inode,
     return 0;
 }
 
+/*
+ * adjust_file_links - add delta to a staged regular file's link count.
+ *
+ * A hard link is just another dirent naming the inode; the record keeps
+ * the count so unlink knows when the last name is gone.  The staged copy
+ * is the authority, and its checksum is refreshed in place so a later
+ * update to the same block does not have to know about this change.
+ */
+static int adjust_file_links(struct write_state *st, uint32_t inode_index,
+                             int delta)
+{
+    struct jexfs3_inode *record;
+    uint32_t links;
+    int rc;
+
+    rc = stage_inode_record(st, inode_index, &record);
+    if (rc != 0)
+        return rc;
+    if (jexfs3_crc_zeroed(record, JEXFS3_INODE_SIZE,
+                          JEXFS3_INODE_CHECKSUM_OFF) != record->checksum)
+        return -EINVAL;
+    if ((record->mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_FILE)
+        return -EISDIR;
+
+    links = record->links;
+    if (delta > 0) {
+        if (links + (uint32_t)delta > 0xFFFFu)
+            return -EMLINK;
+        links += (uint32_t)delta;
+    } else {
+        if (links < (uint32_t)(-delta))
+            return -EINVAL;
+        links -= (uint32_t)(-delta);
+    }
+
+    record->links = (uint16_t)links;
+    record->generation += 1u;
+    record->checksum = jexfs3_crc_zeroed(record, JEXFS3_INODE_SIZE,
+                                         JEXFS3_INODE_CHECKSUM_OFF);
+    return 0;
+}
+
 /* Load a directory inode, checking that it is allocated and a directory. */
 static int load_dir_inode(struct write_state *st, uint32_t index,
                           struct jexfs3_inode *out)
@@ -1863,10 +1905,6 @@ int jexfs3_image_unlink_file(const struct jexfs3_superblock *sb,
     rc = load_file_inode(&st, slot.found_inode, &victim);
     if (rc != 0)
         goto out;
-    if (victim.links != 1) {
-        rc = -EINVAL;
-        goto out;
-    }
 
     rc = dir_remove_entry(&st, &slot);
     if (rc != 0)
@@ -1879,17 +1917,126 @@ int jexfs3_image_unlink_file(const struct jexfs3_superblock *sb,
     if (rc != 0)
         goto out;
 
-    /* The parent map is no longer needed, so the leaf buffer is free. */
-    rc = load_inode_extents(&st, &victim, st.leaf);
+    /* A name is only one reference.  Until the count reaches zero the
+     * data, extents and inode bit all belong to the surviving names, so
+     * the transaction is just the removed dirent and the lower count. */
+    if (victim.links > 1) {
+        rc = adjust_file_links(&st, slot.found_inode, -1);
+        if (rc != 0)
+            goto out;
+    } else {
+        if (victim.links == 0) {
+            rc = -EINVAL;
+            goto out;
+        }
+
+        /* The parent map is no longer needed, so the leaf buffer is free. */
+        rc = load_inode_extents(&st, &victim, st.leaf);
+        if (rc != 0)
+            goto out;
+        rc = check_old_blocks_used(&st, &victim, st.leaf);
+        if (rc != 0)
+            goto out;
+        rc = release_old_blocks(&st, &victim, st.leaf);
+        if (rc != 0)
+            goto out;
+        rc = inode_bitmap_stage(&st, slot.found_inode, 0);
+        if (rc != 0)
+            goto out;
+    }
+
+    if (st.staged_count > sb->journal_blocks - 3u) {
+        rc = -ENOSPC;
+        goto out;
+    }
+    rc = commit_metadata(&st);
+
+out:
+    release_state(&st);
+    return rc;
+}
+
+int jexfs3_image_link(const struct jexfs3_superblock *sb,
+                      const struct jexfs3_write_io *io,
+                      uint32_t parent_inode, const char *name,
+                      uint32_t target_inode)
+{
+    struct write_state st;
+    struct jexfs3_inode dir;
+    struct jexfs3_inode target;
+    struct dir_slot slot;
+    uint8_t *dir_image = NULL;
+    uint32_t need;
+    int grown = 0;
+    int rc;
+
+    if (!sb || !io || !io->read_block || !io->write_block ||
+        !io->alloc || !io->free)
+        return -EINVAL;
+    rc = check_name(name);
+    if (rc != 0)
+        return rc;
+    if (sb->journal_blocks < JEXFS3_JOURNAL_MIN_BLOCKS)
+        return -ENOSYS;
+    if (parent_inode >= sb->inode_count || target_inode >= sb->inode_count)
+        return -EINVAL;
+    if (sb->inode_bitmap_blocks == 0 || sb->inode_table_blocks == 0 ||
+        sb->block_bitmap_blocks == 0)
+        return -EINVAL;
+
+    rc = init_write_state(&st, sb, io);
     if (rc != 0)
         goto out;
-    rc = check_old_blocks_used(&st, &victim, st.leaf);
+
+    rc = load_dir_inode(&st, parent_inode, &dir);
     if (rc != 0)
         goto out;
-    rc = release_old_blocks(&st, &victim, st.leaf);
+    rc = load_inode_extents(&st, &dir, st.leaf);
     if (rc != 0)
         goto out;
-    rc = inode_bitmap_stage(&st, slot.found_inode, 0);
+
+    need = (JEXFS3_DIRENT_MIN + (uint32_t)strlen(name) + 3u) & ~3u;
+    rc = dir_scan(&st, &dir, name, need, &slot);
+    if (rc != 0)
+        goto out;
+    if (slot.found_inode != 0) {
+        rc = -EEXIST;
+        goto out;
+    }
+
+    rc = load_file_inode(&st, target_inode, &target);
+    if (rc != 0)
+        goto out;
+    if (target.links == 0 || target.links == 0xFFFFu) {
+        rc = target.links == 0 ? -EINVAL : -EMLINK;
+        goto out;
+    }
+
+    if (!slot.has_slot) {
+        rc = dir_grow(&st, &dir, name, target_inode, JEXFS3_DIRENT_FILE,
+                      &slot, &dir_image);
+        if (rc != 0)
+            goto out;
+        grown = 1;
+    }
+
+    /* Count the new name before the dirent that relies on it becomes
+     * visible; both edits commit together, so neither can be seen alone. */
+    rc = adjust_file_links(&st, target_inode, 1);
+    if (rc != 0)
+        goto out;
+
+    if (!grown) {
+        rc = dir_add_entry(&st, &slot, target_inode, name,
+                           JEXFS3_DIRENT_FILE);
+        if (rc != 0)
+            goto out;
+        rc = stage_block(&st, slot.split_block, &dir_image);
+        if (rc != 0)
+            goto out;
+    }
+    rc = update_dir_record(&st, parent_inode, &dir, slot.split_block,
+                           dir_image);
     if (rc != 0)
         goto out;
 
@@ -1901,6 +2048,8 @@ int jexfs3_image_unlink_file(const struct jexfs3_superblock *sb,
 
 out:
     release_state(&st);
+    if (grown)
+        io->free(dir_image);
     return rc;
 }
 

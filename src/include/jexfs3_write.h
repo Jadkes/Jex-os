@@ -9,7 +9,7 @@
  * Phase 2b replaces the contents of an existing regular file.  Phase 2c
  * adds file creation and unlinking.  Phase 2d adds offset writes and
  * append.  Phase 2e adds directory creation and removal; directory
- * growth, rename and links are not implemented yet.
+ * growth, rename and hard links build on the same transaction.
  *
  * Thread-safety: the implementation has no static buffers, but the journal
  * helpers it calls keep one.  The kernel serialises calls with its
@@ -147,11 +147,12 @@ int jexfs3_image_create_file(const struct jexfs3_superblock *sb,
 /**
  * jexfs3_image_unlink_file - remove a regular file from a directory.
  *
- * The directory entry becomes a free entry, the inode bitmap bit is
- * cleared and the file's data and extent blocks return to the block
- * bitmap, all in one journal transaction.  The inode record itself is
- * left on disk, as allocated records are only meaningful with their
- * bitmap bit set.
+ * The directory entry becomes a free entry.  When other hard links still
+ * name the inode, only the link count falls and the data stays; on the
+ * last name the inode bitmap bit is cleared and the file's data and
+ * extent blocks return to the block bitmap, all in one journal
+ * transaction.  The inode record itself is left on disk, as allocated
+ * records are only meaningful with their bitmap bit set.
  *
  * @param sb Validated superblock
  * @param io Block access and scratch allocation
@@ -165,6 +166,30 @@ int jexfs3_image_create_file(const struct jexfs3_superblock *sb,
 int jexfs3_image_unlink_file(const struct jexfs3_superblock *sb,
                              const struct jexfs3_write_io *io,
                              uint32_t parent_inode, const char *name);
+
+/**
+ * jexfs3_image_link - add a second name for a regular file.
+ *
+ * The target inode keeps its data and extent blocks; only its link count
+ * rises.  The new directory entry and the incremented inode record commit
+ * in one journal transaction, so a crash leaves either one name or two,
+ * never a name whose count disagrees with the directory.
+ *
+ * @param sb Validated superblock
+ * @param io Block access and scratch allocation
+ * @param parent_inode Directory that receives the new entry
+ * @param name New entry name, 1..JEXFS3_NAME_MAX bytes, no slash
+ * @param target_inode Existing regular file to link
+ * @return 0 on success, -EEXIST when the name is taken, -ENOENT when the
+ *         parent or target is not in use, -EISDIR when the target is a
+ *         directory, -EMLINK when the count would overflow, -ENOSPC when
+ *         no directory slot or journal space is free, -ENOSYS without a
+ *         journal, -EROFS on a read-only device, -EIO on failure
+ */
+int jexfs3_image_link(const struct jexfs3_superblock *sb,
+                      const struct jexfs3_write_io *io,
+                      uint32_t parent_inode, const char *name,
+                      uint32_t target_inode);
 
 /**
  * jexfs3_image_create_dir - add an empty directory to a directory.

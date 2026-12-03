@@ -31,6 +31,7 @@ extern "C" {
 #define ENOSPC  28   /* No space left on device */
 #define ESPIPE  29   /* Illegal seek */
 #define EROFS   30   /* Read-only file system */
+#define EMLINK  31   /* Too many links */
 #define ERANGE        34   /* Result too large */
 #define ENAMETOOLONG  36   /* File name too long */
 #define ENOSYS        38   /* Function not implemented */
