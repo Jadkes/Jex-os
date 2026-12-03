@@ -777,6 +777,25 @@ test-gfx-apps:
 test-gfx-apps-smp: GFXAPPS_SMP = 4
 test-gfx-apps-smp: test-gfx-apps
 
+# Music player check: the same gfx-apps flavor, with a null AC'97 backend so
+# the decoder is paced exactly as it is on real hardware.  Plays the short
+# test.mp3, seeks to the middle, pauses, stops and quits, verifying the list,
+# progress bar and every transport state through serial markers and dumps.
+test-gfx-music:
+	$(Q)$(MAKE) FLAVOR=gfx-apps GRUB_TIMEOUT=0 \
+		$(BUILD)/run-jexos-gfx-apps.iso $(BUILD)/run-jexos-gfx-apps.img
+	$(Q)cp $(BUILD)/run-jexos-gfx-apps.img $(BUILD)/gfx-music.img
+	$(Q)SMP_CPUS=$(or $(MUSIC_SMP),1) tools/music-shot.sh \
+		$(BUILD)/run-jexos-gfx-apps.iso \
+		$(BUILD)/gfx-music.img $(BUILD)/gfx-music-serial.log \
+		$(BUILD)/gfx-music-monitor.sock $(BUILD)/gfx-music-paused.ppm \
+		$(BUILD)/gfx-music-stopped.ppm $(BUILD)/gfx-music-restored.ppm
+
+# Two CPUs is the case where the decoder is actually pinned away from the
+# shell: CPU 0 draws while CPU 1 decodes.
+test-gfx-music-smp: MUSIC_SMP = 2
+test-gfx-music-smp: test-gfx-music
+
 # Headless PS/2 input check.  The gfx-input flavor dwells longer in LFB while
 # the host injects mouse motion and button clicks through QEMU's monitor.
 test-gfx-input:
@@ -874,6 +893,6 @@ help:
 
 -include $(DEPS)
 
-.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx test-gfx-runtime test-gfx-runtime-smp test-gfx-input test-gfx-widgets test-gfx-apps test-gfx-apps-smp test-libgfx run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
+.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx test-gfx-runtime test-gfx-runtime-smp test-gfx-input test-gfx-widgets test-gfx-apps test-gfx-apps-smp test-gfx-music test-gfx-music-smp test-libgfx run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
 
 FORCE:

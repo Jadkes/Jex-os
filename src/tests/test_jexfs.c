@@ -158,10 +158,72 @@ static void test_jexfs_path_semantics(void)
                 "directory cleanup failed");
 }
 
+static void test_jexfs_readdir(void)
+{
+    int root = jexfs_open("/");
+    if (root < 0) {
+        test_fail("open root failed");
+        return;
+    }
+
+    static const char name_a[] = "selftest-rd-a.txt";
+    static const char name_b[] = "selftest-rd-b.bin";
+    static const char payload[] = "readdir";
+    uint32_t payload_len = (uint32_t)sizeof(payload) - 1u;
+
+    int file_a = jexfs_create(name_a);
+    if (file_a < 0)
+        file_a = jexfs_open(name_a);
+    int file_b = jexfs_create(name_b);
+    if (file_b < 0)
+        file_b = jexfs_open(name_b);
+    if (file_a < 0 || file_b < 0) {
+        if (file_a >= 0)
+            jexfs_remove(name_a);
+        test_fail("create readdir files failed");
+        return;
+    }
+    if (jexfs_write(file_a, payload, payload_len, 0) != (int)payload_len) {
+        jexfs_remove(name_a);
+        jexfs_remove(name_b);
+        test_fail("write readdir file failed");
+        return;
+    }
+
+    uint32_t offset = 0;
+    jexfs_dirent_t entry;
+    int saw_a = 0, saw_b = 0, saw_dot = 0, rc;
+    uint32_t seen_size = 0;
+    uint16_t seen_inode = 0;
+
+    while ((rc = jexfs_readdir((uint32_t)root, &offset, &entry)) == 1) {
+        if (strcmp(entry.name, name_a) == 0) {
+            saw_a = 1;
+            seen_size = entry.size;
+            seen_inode = entry.inode;
+        } else if (strcmp(entry.name, name_b) == 0) {
+            saw_b = 1;
+        } else if (strcmp(entry.name, ".") == 0 ||
+                   strcmp(entry.name, "..") == 0) {
+            saw_dot = 1;
+        }
+    }
+
+    jexfs_remove(name_a);
+    jexfs_remove(name_b);
+
+    TEST_ASSERT(rc == 0, "readdir did not end cleanly");
+    TEST_ASSERT(saw_a && saw_b, "readdir missed a created entry");
+    TEST_ASSERT(!saw_dot, "readdir returned dot entries");
+    TEST_ASSERT(seen_size == payload_len, "readdir size wrong");
+    TEST_ASSERT(seen_inode == (uint16_t)file_a, "readdir inode wrong");
+}
+
 void register_jexfs_tests(void)
 {
     test_register("jexfs_roundtrip", "9KB create/write/read/remove", test_jexfs_roundtrip);
     test_register("jexfs_remove_missing", "remove nonexistent fails cleanly", test_jexfs_remove_missing);
     test_register("jexfs_path_semantics", "trailing slash and dir type checks", test_jexfs_path_semantics);
     test_register("jexfs_writers", "2 cpus write separate files", test_jexfs_concurrent_writers);
+    test_register("jexfs_readdir", "enumerate entries, skip dots, report size", test_jexfs_readdir);
 }
