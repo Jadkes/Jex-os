@@ -103,8 +103,8 @@ static void drain_output(void)
         sleep(20);
 }
 
-int mp3_decode_file(const char* path, mp3_sink_t sink, int (*stop)(void),
-                    mp3_info_t* info)
+int mp3_decode_file_at(const char* path, uint32_t start_byte, mp3_sink_t sink,
+                       int (*stop)(void), mp3_info_t* info)
 {
     mp3dec_t* decoder;
     uint8_t* window;
@@ -132,6 +132,14 @@ int mp3_decode_file(const char* path, mp3_sink_t sink, int (*stop)(void),
     if (fd < 0) {
         rc = -ENOENT;
         goto release;
+    }
+
+    if (start_byte) {
+        if (fs_seek(fd, (int)start_byte, 0) < 0) {
+            fs_close(fd);
+            rc = -EIO;
+            goto release;
+        }
     }
 
     decoder = kmalloc(sizeof(*decoder));
@@ -254,6 +262,12 @@ free:
 release:
     player_release();
     return rc;
+}
+
+int mp3_decode_file(const char* path, mp3_sink_t sink, int (*stop)(void),
+                    mp3_info_t* info)
+{
+    return mp3_decode_file_at(path, 0, sink, stop, info);
 }
 
 /* Every decoded frame goes straight to the ring, which applies the

@@ -65,6 +65,25 @@ int mp3_decode_file(const char* path, mp3_sink_t sink, int (*stop)(void),
                     mp3_info_t* info);
 
 /**
+ * @brief Like mp3_decode_file(), but start reading at a byte offset.
+ *
+ * Used for seeking: the offset should be frame-aligned in spirit but need
+ * not be exactly.  minimp3 skips junk until the next sync word, and the
+ * bit reservoir may glitch the first few frames; both are preferable to
+ * decoding the whole prefix at CPU speed.  info->frames counts only the
+ * frames decoded after the offset.
+ *
+ * @param path       File to decode.
+ * @param start_byte Byte offset to seek to before reading.
+ * @param sink       Destination for each decoded frame; may be NULL.
+ * @param stop       Polled once per decoded frame; returning nonzero aborts.
+ * @param info       Optional; receives the stream properties.
+ * @return Same codes as mp3_decode_file().
+ */
+int mp3_decode_file_at(const char* path, uint32_t start_byte, mp3_sink_t sink,
+                       int (*stop)(void), mp3_info_t* info);
+
+/**
  * @brief Decode a whole file to the AC'97 output.
  *
  * Blocks until the file has been handed to the audio ring and the ring
