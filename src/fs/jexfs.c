@@ -849,6 +849,87 @@ next:
     terminal_writestring("\n");
 }
 
+/*
+ * jexfs_readdir_nolock - Copy one live directory entry, skipping . and ..
+ *
+ * Mirrors the block walk in jexfs_list_dir_nolock so both see the same
+ * entries: a byte offset is the cookie, zeroed runs are holes, and an
+ * entry never straddles a block boundary in a filesystem mkfs produced.
+ * A corrupt length is treated as end-of-block instead of walking past it.
+ */
+static int jexfs_readdir_nolock(uint32_t dir_inode, uint32_t *offset,
+                                jexfs_dirent_t *out)
+{
+    if (!jexfs_mounted)
+        return -ENODEV;
+    if (!offset || !out)
+        return -EINVAL;
+
+    struct jex_inode di;
+    jexfs_read_inode_raw(dir_inode, &di);
+    if ((di.mode & JEXFS_TYPE_MASK) != JEXFS_TYPE_DIR)
+        return -ENOTDIR;
+
+    uint8_t buf[BLOCK_SIZE];
+    uint32_t off = *offset;
+
+    while (off + 5 <= di.size) {
+        uint32_t lb = off / BLOCK_SIZE;
+        uint32_t bo = off % BLOCK_SIZE;
+
+        uint32_t phys = jexfs_bmap(&di, lb);
+        if (phys == 0)
+            break;              /* hole: nothing past it is reachable */
+
+        read_block(phys, buf);
+        while (bo + 5 <= BLOCK_SIZE && off < di.size) {
+            struct jex_dir_entry *de = (struct jex_dir_entry *)(buf + bo);
+            if (de->inode == 0 && de->name_len == 0) {
+                bo += 5;
+                off += 5;
+                continue;
+            }
+
+            uint32_t entry_size = 5u + de->name_len;
+            if (entry_size < 5u || bo + entry_size > BLOCK_SIZE) {
+                off += BLOCK_SIZE - bo;   /* corrupt: skip the rest */
+                break;
+            }
+
+            if (de->inode != 0) {
+                int is_dot = de->name_len == 1 && de->name[0] == '.';
+                int is_dotdot = de->name_len == 2 && de->name[0] == '.' &&
+                                de->name[1] == '.';
+                if (!is_dot && !is_dotdot) {
+                    uint16_t copy = de->name_len;
+                    if (copy >= JEXFS_NAME_MAX)
+                        copy = JEXFS_NAME_MAX - 1u;
+                    memcpy(out->name, de->name, copy);
+                    out->name[copy] = '\0';
+                    out->inode = de->inode;
+                    out->type = de->file_type;
+
+                    struct jex_inode child;
+                    jexfs_read_inode_raw(de->inode, &child);
+                    out->size = child.size;
+
+                    *offset = off + entry_size;
+                    return 1;
+                }
+            }
+
+            bo += entry_size;
+            off += entry_size;
+        }
+
+        if (off % BLOCK_SIZE)
+            off += BLOCK_SIZE - (off % BLOCK_SIZE);
+    }
+
+    *offset = off;
+    return 0;
+}
+
 /**
  * jexfs_release_module -- Return the module root image to the PMM.
  *
@@ -1140,4 +1221,12 @@ void jexfs_list_dir(uint32_t inode_idx)
     mutex_lock(&fs_lock);
     jexfs_list_dir_nolock(inode_idx);
     mutex_unlock(&fs_lock);
+}
+
+int jexfs_readdir(uint32_t dir_inode, uint32_t *offset, jexfs_dirent_t *out)
+{
+    mutex_lock(&fs_lock);
+    int ret = jexfs_readdir_nolock(dir_inode, offset, out);
+    mutex_unlock(&fs_lock);
+    return ret;
 }

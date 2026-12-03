@@ -67,6 +67,19 @@ struct jex_dir_entry {
     char     name[];
 } __attribute__((packed));
 
+/* Longest name jexfs_readdir() will return, terminator included.  On-disk
+ * names are length-prefixed with no fixed cap; longer ones are truncated
+ * here rather than handed to a caller that cannot size its buffer. */
+#define JEXFS_NAME_MAX 64
+
+/** One directory entry as returned by jexfs_readdir(). */
+typedef struct jexfs_dirent {
+    uint16_t inode;                 /**< Child inode number. */
+    uint8_t  type;                  /**< JEXFS_DIRENT_FILE or JEXFS_DIRENT_DIR. */
+    uint32_t size;                  /**< Child size in bytes (0 for dirs). */
+    char     name[JEXFS_NAME_MAX];  /**< NUL-terminated, truncated to fit. */
+} jexfs_dirent_t;
+
 extern uint32_t cwd_inode;
 
 /* Root backing store, reported by the boot banner. */
@@ -109,6 +122,20 @@ int  jexfs_remove(const char *name);
 int  jexfs_rename(const char *old_name, const char *new_name);
 int  jexfs_get_size(int inode_idx);
 void jexfs_list_dir(uint32_t inode_idx);
+
+/**
+ * jexfs_readdir - Iterate one directory entry at a time.
+ *
+ * Unlike jexfs_list_dir(), which formats straight to the terminal, this
+ * copies the entry into caller memory so a GUI can build a list.
+ *
+ * @param dir_inode Directory inode to walk.
+ * @param offset    Cookie: start at 0 and pass back unchanged each call.
+ * @param out       Receives the next non-dot entry.
+ * @return 1 on an entry, 0 at end of directory, negative errno on error.
+ */
+int  jexfs_readdir(uint32_t dir_inode, uint32_t *offset, jexfs_dirent_t *out);
+
 void read_block(uint32_t block, uint8_t *buffer);
 void write_block(uint32_t block, const uint8_t *buffer);
 
