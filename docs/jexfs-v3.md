@@ -85,7 +85,7 @@ superblock to match the primary byte-for-byte.
 | Offset | Field | Notes |
 |---:|---|---|
 | 0 | `mode` | POSIX type nibble (`0x8000` file, `0x4000` dir) + permissions |
-| 2 | `links` | Files: 1.  Directories: 2 + subdirectories |
+| 2 | `links` | Files: number of names.  Directories: 2 + subdirectories |
 | 4 | `uid`, `gid` | 16 bits each |
 | 8 | `flags` | Reserved, 0 |
 | 12 | `generation` | Per-inode generation |
@@ -332,11 +332,17 @@ Creation and unlinking share the same staging rules:
   record, claims its inode-bitmap bit and adds a dirent to the parent,
   then recomputes the parent's data crc.  All of those blocks are one
   transaction, so a crash leaves the file absent or complete.
-- Unlinking finds the dirent, checks the inode is an unshared regular
-  file, turns the dirent into a free entry, returns the file's data and
-  extent blocks to the block bitmap, clears the inode-bitmap bit and
-  updates the parent crc, again in one transaction.  The inode record is
-  left on disk; a clear bitmap bit means it is not in use.
+- Unlinking finds the dirent.  While another name still refers to the
+  inode, only the dirent turns into a free entry and the link count falls,
+  in one transaction; the data and extent blocks stay with the surviving
+  names.  On the last name it returns the file's data and extent blocks to
+  the block bitmap and clears the inode-bitmap bit as well.  The inode
+  record is left on disk; a clear bitmap bit means it is not in use.
+- Linking adds a dirent for an existing regular file without copying its
+  data: the new entry and the incremented `links` field commit together,
+  so a crash leaves one name or two, never a name whose count disagrees.
+  Directories are rejected with `-EISDIR`, a taken name with `-EEXIST`,
+  and a count already at 65535 with `-EMLINK`.
 - If the parent has no free entry and no used entry with enough unused
   tail, `dir_grow` appends one data block.  Its first dirent covers the
   whole block and holds the new name; the block is written and flushed
@@ -476,10 +482,15 @@ A tenth scenario truncates `hello.txt` through
 `jexfs3_image_truncate_file()`.  Replay must leave the old file or the
 complete shortened one.
 
+An eleventh scenario links `hello.txt` to a second name, then builds the
+two-name image and crashes an unlink that drops one of them.  Every budget
+must replay to exactly one name with a count of one or two names with a
+count of two, and the data must be byte-identical in both outcomes.
+
 `make check-v3` builds the test trees and images and runs the verifier
 over each.  `make crash-sim` runs `j3crash` over the main image, the
 depth-2 image with `--depth2` and the hash image with `--hash`, writes all
-255 crash images, and runs the full verifier with `--replay` over each one.
+crash images, and runs the full verifier with `--replay` over each one.
 `make FLAVOR=test run-test` packs four images into the v2 test rootfs:
 `/jexfs3.img` (the extent test), `/jexfs3-journal.img` (a 48-block
 image with an 8-block journal), `/jexfs3-deep.img` (260 one-block
@@ -492,7 +503,11 @@ transaction on a read-only device fails with `-EROFS`.  A further test
 creates two files, writes one through `jexfs3_replace_file()`, unlinks
 it, walks the directory (the free entry must not appear), remounts and
 confirms the surviving file, and checks that a read-only device refuses
-create and unlink.  Another appends, overwrites a middle range and writes
+create and unlink.  A hard-link test adds a second name in the root and a
+third in a subdirectory, writes through the shared inode, removes the
+names one at a time, and confirms the data survives until the last name
+and the blocks are freed after it, across two remounts.  Another appends,
+overwrites a middle range and writes
 past EOF, then checks the zero-filled gap and the remounted bytes.  The
 one creates a directory, checks `.` and `..`, refuses `rmdir` while a
 file or subdirectory remains, removes the tree, and confirms the link
@@ -516,6 +531,7 @@ remount.
 - `jexfs3_truncate(inode, size)`
 - `jexfs3_create_file(path, &inode)`
 - `jexfs3_unlink_file(path)`
+- `jexfs3_link(target_path, new_path)`
 - `jexfs3_create_dir(path, &inode)`
 - `jexfs3_unlink_dir(path)`
 - `jexfs3_rename(old_path, new_path)`
@@ -531,15 +547,16 @@ validates both superblocks, replays a committed transaction (re-reading
 and revalidating the superblock afterwards, since a transaction can
 rewrite it), then checks the root inode.  `jexfs3_verify()` walks every
 allocated inode, recomputes its data crc, checks dirent chains and child
-types, and confirms every allocated inode is reachable from the root.
+types, requires each regular file's link count to equal its number of
+names, and confirms every allocated inode is reachable from the root.
 
 `src/include/jexfs3_journal.h` exposes the shared journal API
 (`check`, `replay`, `write`, `clear`) used by the kernel, `jexfsck3` and
 `j3crash`.  `src/include/jexfs3_write.h` exposes the shared image writer
 (`jexfs3_image_replace_file`, `jexfs3_image_write_file`,
 `jexfs3_image_create_file`, `jexfs3_image_unlink_file`,
-`jexfs3_image_create_dir`, `jexfs3_image_unlink_dir`) used by the kernel
-wrapper and `j3crash`.
+`jexfs3_image_link`, `jexfs3_image_create_dir`,
+`jexfs3_image_unlink_dir`) used by the kernel wrapper and `j3crash`.
 One implementation of each rule means the verifier cannot accept a
 transaction the kernel would reject.
 
@@ -556,6 +573,7 @@ transaction the kernel would reject.
 | 2e | Directory creation and removal | done |
 | 2f | Directory growth by appending one block | done |
 | 2g | Rename, cross-directory moves and directory reparenting | done |
+| 2h | Hard links: second dirent, counted unlink | done |
 | 3a | Depth-2 extent trees (root + leaves), reader/writer/fsck | done |
 | 3b | Delayed allocation (whole-file COW with contiguous commit) | done |
 | 3c | Optional on-disk directory hash indexes | done |
@@ -564,9 +582,10 @@ transaction the kernel would reject.
 
 Phase 2b replaces existing regular files, phase 2c creates and unlinks
 them, phase 2d writes ranges and appends, phase 2e creates and removes
-empty directories, phase 2f grows a full directory by one block, and
-phase 2g renames and moves entries.  Phase 4 adds a host v2→v3 converter
+empty directories, phase 2f grows a full directory by one block, phase 2g
+renames and moves entries, and phase 2h adds hard links with a counted
+unlink.  Phase 4 adds a host v2→v3 converter
 whose output is verified byte-for-byte by `jexfsck3`; the live rootfs
 still boots v2.  Truncating to an exact size is in, with a crash scenario
-at every write boundary.  Symbolic links and hard links are still ahead;
-the shared writer is the place those operations will build on.
+at every write boundary.  Symbolic links are still ahead; the shared
+writer is the place that operation will build on.
