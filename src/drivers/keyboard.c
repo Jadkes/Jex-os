@@ -127,8 +127,11 @@ void keyboard_callback(registers_t *regs) {
     uint8_t scancode = inb(KBD_DATA_PORT);
     if (scancode == KBD_EXT_PREFIX)
         return;
-    if (scancode == KBD_ACK || scancode == KBD_SELFTEST_OK ||
-        scancode == KBD_RESEND || scancode == 0)
+    /* 0xAA is both the controller's self-test reply and the left-Shift
+     * break code.  Filtering it here swallowed the release, so shift_held
+     * stayed set and every later keystroke came out uppercase.  Only the
+     * replies that are not valid scancodes may be dropped. */
+    if (scancode == KBD_ACK || scancode == KBD_RESEND || scancode == 0)
         return;
 
     if (scancode & KBD_RELEASE_BIT) {

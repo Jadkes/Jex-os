@@ -15,9 +15,9 @@
 #define KBD_EXT_PREFIX       0xE0    /* extended-key prefix byte   */
 
 /* Controller/device protocol replies that can be delivered on IRQ1 when a
- * PS/2 mouse probe re-enables the keyboard port; they are not keystrokes. */
+ * PS/2 mouse probe re-enables the keyboard port; they are not keystrokes.
+ * 0xAA is deliberately absent: it is also the left-Shift break code. */
 #define KBD_ACK              0xFA
-#define KBD_SELFTEST_OK      0xAA
 #define KBD_RESEND           0xFE
 
 /* Pseudo-ASCII values the tables emit for extended keys.
