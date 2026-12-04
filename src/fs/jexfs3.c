@@ -976,6 +976,12 @@ static int resolve_nolock(const char *path, int follow_final,
     }
 
 out:
+    /* The directory lookup helpers report "found" as 1, and the symlink
+     * expansion leaves read_nolock's byte count in rc.  Success paths that
+     * return without re-reading an inode would otherwise hand that positive
+     * value back to the caller, which treats non-zero as an error. */
+    if (rc > 0)
+        rc = 0;
     kfree(work);
     kfree(spare);
     return rc;
