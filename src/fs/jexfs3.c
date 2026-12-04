@@ -794,54 +794,90 @@ static int dirhash_lookup_nolock(const struct jexfs3_inode *dir,
 }
 
 /*
- * lookup_nolock - resolve an absolute path.  The caller holds fs3_lock.
+ * resolve_nolock - resolve an absolute path, following symlinks.
+ *
+ * The caller holds fs3_lock.  Components are resolved one at a time; a
+ * symlink replaces the pending path with its target, relative targets
+ * resolving against the directory that holds the link.  follow_final
+ * selects between stat() and lstat() behaviour for the last component.
+ *
+ * Two path buffers are swapped on expansion: the kernel stack cannot hold
+ * a 4 KB path, and building the new path in place would overwrite the
+ * remainder still to be consumed.  A combined path above JEXFS3_PATH_MAX
+ * is an error, and a chain deeper than JEXFS3_SYMLINK_MAX is a loop.
  */
-static int lookup_nolock(const char *path, uint32_t *inode_out)
+static int resolve_nolock(const char *path, int follow_final,
+                          uint32_t *inode_out)
 {
+    char *work;
+    char *spare;
     char name[JEXFS3_NAME_MAX + 1];
+    char *current_path;
+    size_t path_len;
+    size_t pos = 0;
     uint32_t current;
-    const char *p;
-    int rc;
+    unsigned followed = 0;
+    int rc = 0;
 
+    if (!path)
+        return -EINVAL;
+    path_len = strlen(path);
+    if (path_len > JEXFS3_PATH_MAX)
+        return -ENAMETOOLONG;
+
+    work = (char *)kmalloc(JEXFS3_PATH_MAX + 1);
+    spare = (char *)kmalloc(JEXFS3_PATH_MAX + 1);
+    if (!work || !spare) {
+        kfree(work);
+        kfree(spare);
+        return -ENOMEM;
+    }
+    memcpy(work, path, path_len + 1);
+    current_path = work;
     current = fs3_sb.root_inode;
-    p = path;
-    while (*p == '/')
-        p++;
 
-    if (*p == '\0') {
+    while (current_path[pos] == '/')
+        pos++;
+    if (current_path[pos] == '\0') {
         *inode_out = current;
-        return 0;
+        goto out;
     }
 
-    while (*p) {
+    for (;;) {
         struct jexfs3_inode dir_inode;
-        uint32_t len = 0;
+        struct jexfs3_inode child_inode;
+        size_t name_len = 0;
         uint64_t cookie = 0;
         uint32_t child = 0;
         uint8_t type = 0;
         int found = 0;
+        int is_last;
 
-        while (*p && *p != '/') {
-            if (len >= JEXFS3_NAME_MAX)
-                return -ENAMETOOLONG;
-            name[len++] = *p++;
+        while (current_path[pos] && current_path[pos] != '/') {
+            if (name_len >= JEXFS3_NAME_MAX) {
+                rc = -ENAMETOOLONG;
+                goto out;
+            }
+            name[name_len++] = current_path[pos++];
         }
-        name[len] = '\0';
-        while (*p == '/')
-            p++;
+        name[name_len] = '\0';
+        while (current_path[pos] == '/')
+            pos++;
+        is_last = current_path[pos] == '\0';
 
         rc = inode_read_nolock(current, &dir_inode);
         if (rc != 0)
-            return rc;
+            goto out;
 
         /* A valid hash index answers with one block read; a broken one
          * falls back to the linear chain, which is always authoritative. */
         if (dir_inode.dir_hash_root != 0) {
-            rc = dirhash_lookup_nolock(&dir_inode, name, len, &child);
+            rc = dirhash_lookup_nolock(&dir_inode, name, name_len, &child);
             if (rc > 0) {
                 found = 1;
             } else if (rc == 0) {
-                return -ENOENT;
+                rc = -ENOENT;
+                goto out;
             }
         }
 
@@ -852,7 +888,7 @@ static int lookup_nolock(const char *path, uint32_t *inode_out)
                 rc = readdir_nolock(current, &cookie, entry, sizeof(entry),
                                     &child, &type);
                 if (rc < 0)
-                    return rc;
+                    goto out;
                 if (rc == 0)
                     break;
                 if (strcmp(entry, name) == 0) {
@@ -861,23 +897,93 @@ static int lookup_nolock(const char *path, uint32_t *inode_out)
                 }
             }
         }
-        if (!found)
-            return -ENOENT;
+        if (!found) {
+            rc = -ENOENT;
+            goto out;
+        }
 
-        if (*p != '\0') {
-            struct jexfs3_inode child_inode;
+        if (is_last && !follow_final) {
+            *inode_out = child;
+            goto out;
+        }
 
-            rc = inode_read_nolock(child, &child_inode);
-            if (rc != 0)
-                return rc;
-            if ((child_inode.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_DIR)
-                return -ENOTDIR;
+        rc = inode_read_nolock(child, &child_inode);
+        if (rc != 0)
+            goto out;
+
+        if ((child_inode.mode & JEXFS3_TYPE_MASK) == JEXFS3_TYPE_LINK) {
+            size_t target_len = (size_t)child_inode.size;
+            size_t rest_len;
+            size_t new_len;
+
+            if (++followed > JEXFS3_SYMLINK_MAX) {
+                rc = -ELOOP;
+                goto out;
+            }
+            if (target_len == 0 || target_len > JEXFS3_SYMLINK_MAX_BYTES) {
+                rc = -ENAMETOOLONG;
+                goto out;
+            }
+            rc = read_nolock(&child_inode, spare, (uint32_t)target_len, 0);
+            if (rc != (int)target_len) {
+                rc = rc < 0 ? rc : -EIO;
+                goto out;
+            }
+            if (spare[0] == '/')
+                current = fs3_sb.root_inode;
+
+            rest_len = is_last ? 0 : strlen(current_path + pos);
+            new_len = target_len + (rest_len != 0 ? rest_len + 1 : 0);
+            if (new_len > JEXFS3_PATH_MAX) {
+                rc = -ENAMETOOLONG;
+                goto out;
+            }
+            if (rest_len != 0) {
+                spare[target_len] = '/';
+                memcpy(spare + target_len + 1, current_path + pos,
+                       rest_len + 1);
+            } else {
+                spare[target_len] = '\0';
+            }
+
+            /* Swap the buffers; the old path is now the spare. */
+            {
+                char *tmp = current_path;
+
+                current_path = spare;
+                spare = tmp;
+            }
+            pos = 0;
+            while (current_path[pos] == '/')
+                pos++;
+            if (current_path[pos] == '\0') {
+                *inode_out = current;
+                goto out;
+            }
+            continue;
+        }
+
+        if (!is_last &&
+            (child_inode.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_DIR) {
+            rc = -ENOTDIR;
+            goto out;
         }
         current = child;
+        if (is_last) {
+            *inode_out = current;
+            goto out;
+        }
     }
 
-    *inode_out = current;
-    return 0;
+out:
+    kfree(work);
+    kfree(spare);
+    return rc;
+}
+
+static int lookup_nolock(const char *path, uint32_t *inode_out)
+{
+    return resolve_nolock(path, 1, inode_out);
 }
 
 int jexfs3_lookup(const char *path, uint32_t *inode_out)
@@ -1147,7 +1253,8 @@ int jexfs3_link(const char *target_path, const char *new_path)
         return -EROFS;
 
     mutex_lock(&fs3_lock);
-    rc = lookup_nolock(target_path, &target);
+    /* link() names the target itself, so a final symlink is not followed. */
+    rc = resolve_nolock(target_path, 0, &target);
     if (rc == 0)
         rc = lookup_parent_nolock(new_path, &parent, name);
     if (rc == 0) {
@@ -1156,6 +1263,88 @@ int jexfs3_link(const char *target_path, const char *new_path)
         fs3_cache_valid = 0;
         invalidate_ext_caches();
     }
+    mutex_unlock(&fs3_lock);
+    return rc;
+}
+
+/*
+ * jexfs3_symlink - create a symbolic link at path pointing at target.
+ *
+ * The target is stored verbatim; resolution happens on later lookups, so
+ * the target does not have to exist now.
+ */
+int jexfs3_symlink(const char *target, const char *path, uint32_t *inode_out)
+{
+    char name[JEXFS3_NAME_MAX + 1];
+    struct jexfs3_write_io io;
+    uint32_t parent;
+    uint32_t inode = 0;
+    size_t target_len;
+    int rc;
+
+    if (!target || !path)
+        return -EINVAL;
+    if (!fs3_mounted)
+        return -ENODEV;
+    if (!fs3_dev.write_block)
+        return -EROFS;
+    target_len = strlen(target);
+    if (target_len == 0)
+        return -EINVAL;
+    if (target_len > JEXFS3_SYMLINK_MAX_BYTES)
+        return -ENAMETOOLONG;
+
+    mutex_lock(&fs3_lock);
+    rc = lookup_parent_nolock(path, &parent, name);
+    if (rc == 0) {
+        fs3_write_io(&io);
+        rc = jexfs3_image_symlink(&fs3_sb, &io, parent, name, target,
+                                  (uint32_t)target_len, &inode);
+        fs3_cache_valid = 0;
+        invalidate_ext_caches();
+    }
+    mutex_unlock(&fs3_lock);
+
+    if (rc == 0 && inode_out)
+        *inode_out = inode;
+    return rc;
+}
+
+/*
+ * jexfs3_readlink - copy a symbolic link's target into caller memory.
+ *
+ * Intermediate symlinks are followed, but the final component is not: the
+ * caller asked about the link, not what it points at.  A short buffer gets
+ * a truncated target and the length copied, as POSIX readlink() does.
+ */
+int jexfs3_readlink(const char *path, char *buf, uint32_t size)
+{
+    struct jexfs3_inode inode;
+    uint32_t inode_index;
+    uint32_t data_blocks;
+    uint32_t copied;
+    int rc;
+
+    if (!path || (!buf && size != 0))
+        return -EINVAL;
+    if (!fs3_mounted)
+        return -ENODEV;
+
+    mutex_lock(&fs3_lock);
+    rc = resolve_nolock(path, 0, &inode_index);
+    if (rc == 0)
+        rc = inode_read_nolock(inode_index, &inode);
+    if (rc == 0 && (inode.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_LINK)
+        rc = -EINVAL;
+    if (rc == 0)
+        rc = extents_check_nolock(&inode, &data_blocks);
+    if (rc == 0) {
+        copied = inode.size < size ? (uint32_t)inode.size : size;
+        rc = read_nolock(&inode, buf, copied, 0);
+        if (rc >= 0)
+            rc = (int)copied;
+    }
+    (void)data_blocks;
     mutex_unlock(&fs3_lock);
     return rc;
 }
@@ -1269,7 +1458,7 @@ int jexfs3_readdir(uint32_t index, uint64_t *offset, char *name,
  * Entry names, child inode numbers and dirent types are checked against
  * the child inode itself.  "." and ".." must be present and point where
  * the format says they do.  refs[] counts the non-dot names that reach
- * each inode, which is what a regular file's link count must equal.
+ * each inode, which is what a file or symlink link count must equal.
  */
 static int verify_dir_nolock(uint32_t index, const struct jexfs3_inode *inode,
                              uint8_t *reachable, uint32_t *refs)
@@ -1301,6 +1490,8 @@ static int verify_dir_nolock(uint32_t index, const struct jexfs3_inode *inode,
         if (type == JEXFS3_DIRENT_DIR && child_type != JEXFS3_TYPE_DIR)
             return -EINVAL;
         if (type == JEXFS3_DIRENT_FILE && child_type != JEXFS3_TYPE_FILE)
+            return -EINVAL;
+        if (type == JEXFS3_DIRENT_LINK && child_type != JEXFS3_TYPE_LINK)
             return -EINVAL;
 
         if (strcmp(name, ".") == 0) {
@@ -1377,7 +1568,8 @@ static int verify_nolock(void)
         if (rc != 0)
             goto out;
         type = inode.mode & JEXFS3_TYPE_MASK;
-        if (type != JEXFS3_TYPE_FILE && type != JEXFS3_TYPE_DIR) {
+        if (type != JEXFS3_TYPE_FILE && type != JEXFS3_TYPE_DIR &&
+            type != JEXFS3_TYPE_LINK) {
             rc = -EINVAL;
             goto out;
         }
@@ -1444,8 +1636,8 @@ static int verify_nolock(void)
 
     /* Link counts can only be compared after the whole tree is walked,
      * because a name may live in a directory indexed later than the file
-     * it names.  A file needs one reference per link; a directory needs
-     * exactly one parent entry (none for the root). */
+     * it names.  A file or symlink needs one reference per link; a
+     * directory needs exactly one parent entry (none for the root). */
     for (index = 0; index < fs3_sb.inode_count; index++) {
         struct jexfs3_inode inode;
         int used = inode_used_nolock(index);
@@ -1464,7 +1656,7 @@ static int verify_nolock(void)
         rc = inode_read_nolock(index, &inode);
         if (rc != 0)
             goto out;
-        if ((inode.mode & JEXFS3_TYPE_MASK) == JEXFS3_TYPE_FILE) {
+        if ((inode.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_DIR) {
             if (refs[index] != inode.links) {
                 rc = -EINVAL;
                 goto out;

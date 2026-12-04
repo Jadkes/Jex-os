@@ -10,7 +10,8 @@
  * phase 2c creates and unlinks them, phase 2d writes ranges and appends
  * through a copy-on-write recomposition, and phase 2e creates and removes
  * empty directories.  Rename, directory growth and in-place growth are
- * later slices.
+ * later slices.  Symbolic links store their target as ordinary inode data;
+ * lookups follow them, while readlink() and link() address the link itself.
  */
 
 #ifndef JEXFS3_FS_H
@@ -71,6 +72,9 @@ int jexfs3_superblock(struct jexfs3_superblock *out);
 
 /**
  * jexfs3_lookup - resolve an absolute path to an inode number.
+ *
+ * Symlinks in any position, including the last, are followed.  A chain
+ * deeper than JEXFS3_SYMLINK_MAX fails with -ELOOP.
  *
  * @param path Absolute path using '/'
  * @param inode_out Receives the inode number
@@ -166,13 +170,14 @@ int jexfs3_create_file(const char *path, uint32_t *inode_out);
 int jexfs3_unlink_file(const char *path);
 
 /**
- * jexfs3_link - add a second name for an existing regular file.
+ * jexfs3_link - add a second name for an existing file or symlink.
  *
  * The inode keeps its data and blocks; only the link count and the parent
  * directory change, in one journal transaction.  Directories cannot be
- * linked.  Both paths are resolved under the filesystem lock.
+ * linked.  Both paths are resolved under the filesystem lock, and a final
+ * symlink in target_path is not followed.
  *
- * @param target_path Absolute path of an existing regular file
+ * @param target_path Absolute path of an existing file or symlink
  * @param new_path Absolute path of the new name
  * @return 0 on success, -EEXIST when the new name is taken, -ENOENT when
  *         the target or a parent is missing, -EISDIR when the target is a
@@ -180,6 +185,41 @@ int jexfs3_unlink_file(const char *path);
  *         read-only device, negative errno on other failures
  */
 int jexfs3_link(const char *target_path, const char *new_path);
+
+/**
+ * jexfs3_symlink - create a symbolic link.
+ *
+ * The target text is stored as the new inode's data and is not resolved
+ * at creation time, so it may name a path that does not exist yet.  The
+ * new inode, its data block and the directory entry commit together.
+ *
+ * @param target Link target text
+ * @param path Absolute path of the new link
+ * @param inode_out Optional newly allocated inode number
+ * @return 0 on success, -EINVAL for an empty target, -ENAMETOOLONG for a
+ *         target above JEXFS3_SYMLINK_MAX_BYTES, -EEXIST when the name is
+ *         taken, -ENOENT when the parent is missing, -ENOTDIR when the
+ *         parent is not a directory, -ENOSPC when no inode, block or slot
+ *         is free, -EROFS on a read-only device, negative errno on other
+ *         failures
+ */
+int jexfs3_symlink(const char *target, const char *path,
+                   uint32_t *inode_out);
+
+/**
+ * jexfs3_readlink - read a symbolic link's target.
+ *
+ * Intermediate symlinks are followed, but the final component is not.  A
+ * buffer smaller than the target receives a truncated target; the return
+ * value is the number of bytes copied and no NUL is appended.
+ *
+ * @param path Absolute path of the link
+ * @param buf Destination for the target bytes
+ * @param size Destination capacity
+ * @return Bytes copied (0 is possible only for size 0), or a negative
+ *         errno; -EINVAL when the path does not name a symlink
+ */
+int jexfs3_readlink(const char *path, char *buf, uint32_t size);
 
 /**
  * jexfs3_create_dir - create an empty directory.
@@ -234,7 +274,8 @@ int jexfs3_rename(const char *old_path, const char *new_path);
  * @param name Destination for the NUL-terminated name
  * @param name_cap Capacity of name (must be at least 2)
  * @param child_out Receives the entry's inode number
- * @param type_out Receives JEXFS3_DIRENT_FILE or JEXFS3_DIRENT_DIR
+ * @param type_out Receives JEXFS3_DIRENT_FILE, JEXFS3_DIRENT_DIR or
+ *                 JEXFS3_DIRENT_LINK
  * @return 1 on an entry, 0 at end of directory, negative errno on error
  */
 int jexfs3_readdir(uint32_t inode, uint64_t *offset, char *name,
@@ -246,7 +287,8 @@ int jexfs3_readdir(uint32_t inode, uint64_t *offset, char *name,
  * Walks every allocated inode, validates its checksum and extent list,
  * recomputes its data crc, checks directory entry chains and child
  * types, and confirms that every allocated inode is reachable from the
- * root.  Intended for tests and mkfs validation, not the hot path.
+ * root.  A symlink's target is ordinary data and is covered by the same
+ * checks.  Intended for tests and mkfs validation, not the hot path.
  *
  * @return 0 when clean, negative errno on the first inconsistency.
  */
