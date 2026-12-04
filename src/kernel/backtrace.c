@@ -55,9 +55,9 @@ static void dump_stack_common(int to_terminal)
         log_hex_serial(eip_frames[i]);
         log_serial(">] ");
         log_serial(name);
-        log_serial("+0x");
+        log_serial("+");
         log_hex_serial(offset);
-        log_serial("/0x");
+        log_serial("/");
         log_hex_serial(size);
         log_serial("\n");
         if (to_terminal) {

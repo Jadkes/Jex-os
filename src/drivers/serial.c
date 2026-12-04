@@ -82,18 +82,18 @@ void log_serial(const char* str) {
  * Builds one token and sends it through log_serial() so the klog ring keeps
  * the digits too.  Writing them with write_serial() bypassed klog, which
  * made a panic dump show "0x" with no value, and split the token across
- * two lock acquisitions on SMP.
+ * two lock acquisitions on SMP.  No trailing newline: callers prefix the
+ * value and terminate the line themselves.
  */
 void log_hex_serial(uint32_t n) {
     const char *digits = "0123456789ABCDEF";
-    char buf[12];
+    char buf[11];
     int pos = 0;
 
     buf[pos++] = '0';
     buf[pos++] = 'x';
     for (int i = 28; i >= 0; i -= 4)
         buf[pos++] = digits[(n >> i) & 0xF];
-    buf[pos++] = '\n';
     buf[pos] = '\0';
     log_serial(buf);
 }

@@ -184,9 +184,9 @@ int execve_file(const char* filename, char** argv, char** envp)
     task_t* ct_log = cur_task();
     log_serial("[EXEC] current_task pid=");
     log_hex_serial(ct_log ? ct_log->id : 0);
-    log_serial(" page_directory=0x");
+    log_serial(" page_directory=");
     log_hex_serial(ct_log ? (uint32_t)ct_log->page_directory : 0);
-    log_serial(" CR3=0x");
+    log_serial(" CR3=");
     {
         uint32_t cr3;
         __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
@@ -262,7 +262,7 @@ int execve_file(const char* filename, char** argv, char** envp)
         while (actual_argv[argc]) argc++;
 
         uint32_t entry = elf_load_with_args(file_data, argc, actual_argv);
-        log_serial("[EXEC] entry=0x");
+        log_serial("[EXEC] entry=");
         log_hex_serial(entry);
         log_serial("\n");
         if (entry == 0) {
@@ -285,9 +285,9 @@ int execve_file(const char* filename, char** argv, char** envp)
         {
             extern tss_entry_t tss_entries[NR_CPUS];
             task_t* ct_esp = cur_task();
-            log_serial("[EXEC] TSS.ESP0=0x");
+            log_serial("[EXEC] TSS.ESP0=");
             log_hex_serial(tss_entries[cpu_id()].esp0);
-            log_serial(" task.kstack_top=0x");
+            log_serial(" task.kstack_top=");
             if (ct_esp && ct_esp->kstack)
                 log_hex_serial(ct_esp->kstack + KSTACK_SIZE);
             else

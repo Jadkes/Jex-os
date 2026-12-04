@@ -752,7 +752,7 @@ void dump_pte(void* vaddr) {
         log_hex_serial(pt[ptindex].present);
         log_serial(" user=");
         log_hex_serial(pt[ptindex].user);
-        log_serial(" frame=0x");
+        log_serial(" frame=");
         log_hex_serial(pt[ptindex].frame);
         log_serial(")\n");
     }
@@ -796,7 +796,7 @@ void page_fault_handler(registers_t* regs) {
         log_hex_serial(pte->user);
         log_serial(" present=");
         log_hex_serial(pte->present);
-        log_serial(" frame=0x");
+        log_serial(" frame=");
         log_hex_serial(pte->frame);
         log_serial(")\n");
     }
