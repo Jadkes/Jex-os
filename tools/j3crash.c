@@ -40,6 +40,9 @@
  *  11. jexfs3_image_link() adds a second name and jexfs3_image_unlink_file()
  *      removes one of two names.  Replay must leave the old name/count
  *      pair or the new one, with the data untouched.
+ *  12. jexfs3_image_symlink() adds a link whose target is inode data, and
+ *      unlinking it frees that block.  Replay must leave no link or the
+ *      complete link with its exact target.
  *
  * All scenarios use the same journal and writer code the kernel uses,
  * so they test the real rules rather than a model of them.
@@ -507,7 +510,7 @@ static int read_file_meta(const uint8_t *img, uint32_t index,
 
     if (inode_at(img, index, &inode) != 0)
         return -1;
-    if ((inode.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_FILE)
+    if ((inode.mode & JEXFS3_TYPE_MASK) == JEXFS3_TYPE_DIR)
         return -1;
     *size = inode.size;
     *crc = inode.data_crc;
@@ -521,9 +524,24 @@ static int read_file_links(const uint8_t *img, uint32_t index,
 
     if (inode_at(img, index, &inode) != 0)
         return -1;
-    if ((inode.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_FILE)
+    if ((inode.mode & JEXFS3_TYPE_MASK) == JEXFS3_TYPE_DIR)
         return -1;
     *links = inode.links;
+    return 0;
+}
+
+/* A symlink's target is inode data, so size and crc describe it too. */
+static int read_link_meta(const uint8_t *img, uint32_t index,
+                          uint64_t *size, uint32_t *crc)
+{
+    struct jexfs3_inode inode;
+
+    if (inode_at(img, index, &inode) != 0)
+        return -1;
+    if ((inode.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_LINK)
+        return -1;
+    *size = inode.size;
+    *crc = inode.data_crc;
     return 0;
 }
 
@@ -550,7 +568,7 @@ static int read_file_bytes(const uint8_t *img, uint32_t index,
 
     if (inode_at(img, index, &inode) != 0)
         return -1;
-    if ((inode.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_FILE)
+    if ((inode.mode & JEXFS3_TYPE_MASK) == JEXFS3_TYPE_DIR)
         return -1;
     if (size > inode.size)
         return -1;
@@ -1285,6 +1303,91 @@ static void check_drop_link_case(uint32_t budget, uint32_t inode,
 }
 
 /*
+ * check_symlink_case - crash a symlink creation at one write boundary.
+ *
+ * The old state has no name; the new state has a link whose inode data is
+ * exactly the target bytes.  A replay may leave either, but never a link
+ * with a partial or mismatched target.
+ */
+static void check_symlink_case(uint32_t budget, const char *name,
+                               const char *target, uint32_t *done_out)
+{
+    uint8_t *crash = (uint8_t *)malloc(image_size);
+    struct crash_call call;
+    struct jexfs3_write_io wio;
+    struct jexfs3_journal_io jio;
+    struct jexfs3_journal_info info;
+    uint32_t target_len = (uint32_t)strlen(target);
+    uint32_t target_crc = jexfs3_crc32c(0, target, target_len);
+    uint32_t created = 0;
+    uint32_t found;
+    uint64_t size = 0;
+    uint32_t crc = 0;
+    uint8_t readback[4096];
+    char path[1024];
+    int write_rc;
+    int replay_rc;
+    int data_ok;
+
+    if (!crash)
+        die("out of memory for a symlink crash image");
+    memcpy(crash, base, image_size);
+
+    call.img = crash;
+    call.budget = budget;
+    call.done = 0;
+
+    wio.read_block = crash_read_block;
+    wio.write_block = crash_write_limited;
+    wio.flush = crash_flush;
+    wio.alloc = crash_alloc;
+    wio.free = crash_free;
+    wio.ctx = &call;
+    write_rc = jexfs3_image_symlink(&sb, &wio, sb.root_inode, name, target,
+                                    target_len, &created);
+    if (done_out)
+        *done_out = call.done;
+
+    jio.read_block = crash_read_block;
+    jio.write_block = crash_image_write;
+    jio.flush = crash_flush;
+    jio.ctx = &call;
+    replay_rc = jexfs3_journal_replay(&sb, &jio, &info);
+
+    found = find_file_inode(crash, name);
+    data_ok = found != 0 &&
+              read_link_meta(crash, found, &size, &crc) == 0 &&
+              size == target_len && crc == target_crc &&
+              read_file_bytes(crash, found, readback, target_len) == 0 &&
+              memcmp(readback, target, target_len) == 0;
+
+    cases++;
+    if (replay_rc != 0) {
+        fprintf(stderr, "  FAIL symlink budget=%u: replay returned %d\n",
+                budget, replay_rc);
+        failures++;
+    } else if (found != 0 && !data_ok) {
+        fprintf(stderr, "  FAIL symlink budget=%u: target is incomplete\n",
+                budget);
+        failures++;
+    } else if (found == 0 && write_rc == 0) {
+        fprintf(stderr, "  FAIL symlink budget=%u: success left no entry\n",
+                budget);
+        failures++;
+    }
+
+    if (out_dir) {
+        snprintf(path, sizeof(path), "%s/symlink-%03d-%05u.img",
+                 out_dir, cases, budget);
+        write_image(path, crash);
+    }
+    printf("  symlink budget %6u: %s%s\n", budget,
+           found ? "link present" : "no link",
+           write_rc == 0 ? " (complete)" : "");
+    free(crash);
+}
+
+/*
  * Directory crash scenarios: mkdir allocates one data block holding "."
  * and ".." plus an inode and an entry; rmdir releases them.  Replay must
  * leave the entry absent or the complete directory, and the host verifier
@@ -1830,6 +1933,60 @@ int main(int argc, char **argv)
                                  crc, NULL);
         base = saved_base;
         free(two_link);
+    }
+
+    /*
+     * Symlink scenario: creation stores the target as inode data; unlink
+     * frees that data block.  Every budget must replay to no link or the
+     * complete link with its exact target.
+     */
+    {
+        static const char target[] = "../hello.txt";
+        uint32_t target_len = (uint32_t)(sizeof(target) - 1);
+        uint32_t target_crc = jexfs3_crc32c(0, target, target_len);
+        uint32_t total = 0;
+
+        printf("j3crash: symlink path, hello.sym -> %s\n", target);
+        check_symlink_case(UINT32_MAX, "hello.sym", target, &total);
+        printf("j3crash: symlink path uses %u block writes\n", total);
+        for (uint32_t n = 0; n < total; n++)
+            check_symlink_case(n, "hello.sym", target, NULL);
+
+        /* Build the one-link image once, then crash the unlink. */
+        uint8_t *link_img = (uint8_t *)malloc(image_size);
+        uint8_t *saved_base = base;
+        struct crash_call call;
+        struct jexfs3_write_io wio;
+        uint32_t inode = 0;
+
+        if (!link_img)
+            die("out of memory for the symlink image");
+        memcpy(link_img, base, image_size);
+        call.img = link_img;
+        call.budget = UINT32_MAX;
+        call.done = 0;
+        wio.read_block = crash_read_block;
+        wio.write_block = crash_write_limited;
+        wio.flush = crash_flush;
+        wio.alloc = crash_alloc;
+        wio.free = crash_free;
+        wio.ctx = &call;
+        if (jexfs3_image_symlink(&sb, &wio, sb.root_inode, "hello.sym",
+                                 target, target_len, &inode) != 0 ||
+            call.done == 0)
+            die("cannot build the symlink image");
+
+        base = link_img;
+        total = 0;
+        printf("j3crash: unlink path, remove hello.sym\n");
+        check_unlink_case(UINT32_MAX, inode, target_len, target_crc, &total,
+                          "hello.sym");
+        printf("j3crash: symlink unlink uses %u block writes\n", total);
+        for (uint32_t n = 0; n < total; n++)
+            check_unlink_case(n, inode, target_len, target_crc, NULL,
+                              "hello.sym");
+        base = saved_base;
+        free(link_img);
     }
 
     /*
