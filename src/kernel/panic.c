@@ -4,7 +4,7 @@
  *
  * Replace basic exception halt with comprehensive diagnostic output
  *          including register dump, page fault decode, stack unwind, and
- *          interactive crash recovery (reboot / save dump / halt).
+ *          interactive crash recovery (reboot / dump log / halt).
  * Thread-safety: Interrupts are disabled before any output; no concurrency.
  */
 
@@ -13,9 +13,9 @@
 #include "kernel/backtrace.h"
 #include "terminal.h"
 #include "serial.h"
+#include "klog.h"
 #include "power.h"
 #include "ports.h"
-#include "fs.h"
 #include <string.h>
 
 #include "task.h"
@@ -241,26 +241,14 @@ void panic_handler(registers_t* regs)
             reboot();
         }
         if (key == KEY_D) {
-            int fd = fs_open("/crashlog.hex", 0);
-            if (fd < 0) {
-                fs_create("/crashlog.hex");
-                fd = fs_open("/crashlog.hex", 0);
-            }
-            if (fd >= 0) {
-                fs_write(fd, "JEXOS PANIC DUMP\n", 17);
-                fs_write(fd, "Exception: ", 11);
-                fs_write(fd, ex_name, strlen(ex_name));
-                fs_write(fd, "\n", 1);
-                fs_write(fd, "EIP: ", 5);
-                format_hex(regs->eip, buf);
-                fs_write(fd, buf, 10);
-                fs_write(fd, "\n", 1);
-                fs_close(fd);
-                log_serial("PANIC: crash log saved to /crashlog.hex\n");
-                terminal_writestring("Crash log saved to /crashlog.hex\n");
-            } else {
-                terminal_writestring("Failed to save crash log\n");
-            }
+            /* Panic runs in exception context with IRQs off, and JexFS
+             * takes a sleeping mutex.  fs_open()/fs_write() here would hit
+             * mutex_lock's atomic-context assert and panic a second time,
+             * so dump the log ring to serial/VGA instead.  Both are
+             * read-only and take no sleeping locks. */
+            log_serial("PANIC: dumping crash log to serial\n");
+            klog_dump_serial();
+            klog_dump();
         }
         if (key == KEY_ENTER) {
             log_serial("PANIC: user pressed Enter — halting\n");

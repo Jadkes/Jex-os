@@ -12,6 +12,7 @@
 #include "kernel/printk.h"
 #include "klog.h"
 #include "terminal.h"
+#include "serial.h"
 
 static char klog_buf[KLOG_SIZE];
 static volatile uint32_t klog_pos = 0;
@@ -60,6 +61,31 @@ void klog_dump(void)
         }
     }
     terminal_writestring("\n");
+}
+
+/*
+ * klog_dump_serial - read-only copy of the log ring to the UART.
+ *
+ * Uses write_serial(), not log_serial(): the latter feeds klog_write() and
+ * would mutate the ring while this walk is reading it.  Safe from a panic
+ * handler because it takes no sleeping locks.
+ */
+void klog_dump_serial(void)
+{
+    uint32_t end = klog_pos < KLOG_SIZE ? klog_pos : KLOG_SIZE;
+    uint32_t start = (klog_pos < KLOG_SIZE) ? 0 : (klog_pos % KLOG_SIZE);
+
+    for (uint32_t i = start; i < end; i++) {
+        if (klog_buf[i])
+            write_serial(klog_buf[i]);
+    }
+    if (klog_pos >= KLOG_SIZE) {
+        for (uint32_t i = 0; i < start; i++) {
+            if (klog_buf[i])
+                write_serial(klog_buf[i]);
+        }
+    }
+    write_serial('\n');
 }
 
 void klog_set_level(int level)

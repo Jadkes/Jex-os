@@ -12,6 +12,7 @@
 void klog_init(void);
 void klog_write(int level, const char* str);
 void klog_dump(void);
+void klog_dump_serial(void);
 void klog_set_level(int level);
 int  klog_get_level(void);
 
