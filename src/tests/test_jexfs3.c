@@ -28,14 +28,14 @@
 #define V3_SPLIT_BYTES (16u * JEXFS3_BLOCK_SIZE)
 
 /*
- * A separate, small image for the journal and write tests: 48 blocks
- * (192 KB) fits in a static buffer, which gives the tests a writable
+ * A separate, small image for the journal and write tests: 64 blocks
+ * (256 KB) fits in a static buffer, which gives the tests a writable
  * device.  The host builds it with an 8-block journal, hello.txt and a
  * six-extent big.bin, so replacement can free both data and a leaf
  * extent block.
  */
 #define V3_JOURNAL_IMAGE_PATH  "/jexfs3-journal.img"
-#define V3_JOURNAL_IMAGE_BLOCKS 48u
+#define V3_JOURNAL_IMAGE_BLOCKS 64u
 #define V3_JOURNAL_IMAGE_BYTES (V3_JOURNAL_IMAGE_BLOCKS * JEXFS3_BLOCK_SIZE)
 
 /*
@@ -300,6 +300,83 @@ static void test_jexfs3_readonly(void)
             index++;
         }
         TEST_ASSERT(index == 7, "readdir missed entries");
+    }
+
+    /*
+     * Symlinks in the fixture: a relative target, a parent-relative one,
+     * an absolute one, a chain, a directory link and a self-loop.  A
+     * lookup follows the final link, readlink reports it verbatim.
+     */
+    {
+        static const char nested_target[] = "nested.txt";
+        uint32_t link_inode;
+        uint32_t target_inode;
+        char link_buf[32];
+        int len;
+
+        TEST_ASSERT(jexfs3_lookup("/dir/nested.link", &link_inode) == 0,
+                    "relative symlink did not resolve");
+        TEST_ASSERT(jexfs3_lookup("/dir/nested.txt", &target_inode) == 0 &&
+                    link_inode == target_inode,
+                    "relative symlink resolved to the wrong inode");
+        memset(link_buf, 0, sizeof(link_buf));
+        len = jexfs3_readlink("/dir/nested.link", link_buf, sizeof(link_buf));
+        TEST_ASSERT(len == (int)strlen(nested_target) &&
+                    memcmp(link_buf, nested_target, (size_t)len) == 0,
+                    "readlink returned the wrong target");
+        TEST_ASSERT(jexfs3_readlink("/dir/nested.link", link_buf, 4) == 4 &&
+                    memcmp(link_buf, "nest", 4) == 0,
+                    "readlink did not truncate to the buffer");
+
+        TEST_ASSERT(jexfs3_lookup("/dir/up.link", &link_inode) == 0 &&
+                    jexfs3_lookup("/hello.txt", &target_inode) == 0 &&
+                    link_inode == target_inode,
+                    "parent-relative symlink resolved wrong");
+        TEST_ASSERT(jexfs3_lookup("/dir/abs.link", &link_inode) == 0 &&
+                    jexfs3_lookup("/hello.txt", &target_inode) == 0 &&
+                    link_inode == target_inode,
+                    "absolute symlink resolved wrong");
+        TEST_ASSERT(jexfs3_lookup("/dir/sub.link/deep.txt",
+                                  &link_inode) == 0 &&
+                    jexfs3_lookup("/dir/sub/deep.txt", &target_inode) == 0 &&
+                    link_inode == target_inode,
+                    "directory symlink was not traversed");
+        TEST_ASSERT(jexfs3_lookup("/dir/a.link", &link_inode) == 0 &&
+                    jexfs3_lookup("/dir/nested.txt", &target_inode) == 0 &&
+                    link_inode == target_inode,
+                    "symlink chain did not resolve");
+        TEST_ASSERT(jexfs3_lookup("/dir/loop.link", &link_inode) == -ELOOP,
+                    "a symlink loop did not return ELOOP");
+        TEST_ASSERT(jexfs3_readlink("/hello.txt", link_buf, sizeof(link_buf))
+                    == -EINVAL, "readlink accepted a regular file");
+        TEST_ASSERT(jexfs3_readlink("/dir/missing", link_buf,
+                                    sizeof(link_buf)) == -ENOENT,
+                    "readlink of a missing path did not return ENOENT");
+
+        TEST_ASSERT(jexfs3_lookup("/dir", &target_inode) == 0,
+                    "symlink directory lookup failed");
+        {
+            uint64_t cookie = 0;
+            uint32_t child;
+            char name[JEXFS3_NAME_MAX + 1];
+            uint8_t type;
+            int saw_link = 0;
+
+            for (;;) {
+                int rc = jexfs3_readdir(target_inode, &cookie, name,
+                                        sizeof(name), &child, &type);
+
+                TEST_ASSERT(rc >= 0, "readdir over symlinks failed");
+                if (rc == 0)
+                    break;
+                if (strcmp(name, "nested.link") == 0) {
+                    TEST_ASSERT(type == JEXFS3_DIRENT_LINK,
+                                "symlink dirent type is wrong");
+                    saw_link = 1;
+                }
+            }
+            TEST_ASSERT(saw_link, "symlink missing from readdir");
+        }
     }
 
     /* Error paths. */
@@ -1149,6 +1226,176 @@ static void test_jexfs3_link(void)
 }
 
 /*
+ * Symbolic links: creation stores the target as inode data, lookups follow
+ * relative, absolute and chained targets, readlink reports the stored text,
+ * and unlink frees the target block.  A loop must fail with ELOOP and a
+ * read-only device must refuse creation.
+ */
+static void test_jexfs3_symlink(void)
+{
+    struct memory_image mem;
+    struct jexfs3_device dev;
+    uint32_t inode;
+    uint32_t other;
+    uint32_t target;
+    uint32_t created;
+    char buf[64];
+    int len;
+
+    if (load_journal_image() != 0) {
+        test_skip("jexfs3_symlink (no image in this flavor)");
+        return;
+    }
+
+    mem.base = journal_image;
+    mem.blocks = V3_JOURNAL_IMAGE_BLOCKS;
+    dev = (struct jexfs3_device){
+        .read_block = memory_read_block,
+        .write_block = memory_write_block,
+        .flush = memory_flush,
+        .ctx = &mem,
+        .media_bytes = V3_JOURNAL_IMAGE_BYTES,
+    };
+
+    TEST_ASSERT(jexfs3_mount(&dev) == 0, "symlink test mount failed");
+    TEST_ASSERT(jexfs3_verify() == 0, "initial verify failed");
+    TEST_ASSERT(jexfs3_lookup("/hello.txt", &target) == 0,
+                "symlink target is missing");
+
+    /* Relative target, resolved from the link's directory. */
+    TEST_ASSERT(jexfs3_symlink("hello.txt", "/hello.sym", &inode) == 0,
+                "symlink creation failed");
+    TEST_ASSERT(jexfs3_lookup("/hello.sym", &other) == 0 &&
+                other == target,
+                "relative symlink resolved to the wrong inode");
+    memset(buf, 0, sizeof(buf));
+    len = jexfs3_readlink("/hello.sym", buf, sizeof(buf));
+    TEST_ASSERT(len == 9 && memcmp(buf, "hello.txt", 9) == 0,
+                "readlink returned the wrong target");
+    TEST_ASSERT(jexfs3_readlink("/hello.sym", buf, 4) == 4 &&
+                memcmp(buf, "hell", 4) == 0,
+                "readlink did not truncate");
+    TEST_ASSERT(jexfs3_readlink("/hello.sym", NULL, 0) == 0,
+                "zero-length readlink failed");
+    TEST_ASSERT(jexfs3_verify() == 0, "verify failed after symlink");
+
+    /* The root dirent carries the link type, not the target's type. */
+    TEST_ASSERT(jexfs3_lookup("/", &other) == 0, "root lookup failed");
+    {
+        uint64_t cookie = 0;
+        uint32_t child;
+        uint8_t type;
+        char name[JEXFS3_NAME_MAX + 1];
+        int saw_link = 0;
+
+        for (;;) {
+            int rc = jexfs3_readdir(other, &cookie, name, sizeof(name),
+                                    &child, &type);
+
+            TEST_ASSERT(rc >= 0, "readdir over the root failed");
+            if (rc == 0)
+                break;
+            if (strcmp(name, "hello.sym") == 0) {
+                TEST_ASSERT(type == JEXFS3_DIRENT_LINK,
+                            "symlink dirent type is wrong");
+                saw_link = 1;
+            }
+        }
+        TEST_ASSERT(saw_link, "symlink missing from readdir");
+    }
+
+    /* A target with ".." and one starting at the root. */
+    TEST_ASSERT(jexfs3_symlink("../hello.txt", "/growth/up.sym", &inode) == 0,
+                "parent-relative symlink creation failed");
+    TEST_ASSERT(jexfs3_lookup("/growth/up.sym", &other) == 0 &&
+                other == target,
+                "parent-relative symlink resolved wrong");
+    TEST_ASSERT(jexfs3_symlink("/hello.txt", "/abs.sym", &inode) == 0,
+                "absolute symlink creation failed");
+    TEST_ASSERT(jexfs3_lookup("/abs.sym", &other) == 0 && other == target,
+                "absolute symlink resolved wrong");
+
+    /* A symlink to a directory can act as the parent of a new file. */
+    TEST_ASSERT(jexfs3_lookup("/growth", &other) == 0,
+                "growth directory is missing");
+    TEST_ASSERT(jexfs3_symlink("growth", "/dir.sym", &inode) == 0,
+                "directory symlink creation failed");
+    TEST_ASSERT(jexfs3_lookup("/dir.sym", &inode) == 0 && inode == other,
+                "directory symlink resolved wrong");
+    TEST_ASSERT(jexfs3_create_file("/dir.sym/via.sym", &created) == 0,
+                "creating through a symlinked directory failed");
+    TEST_ASSERT(jexfs3_lookup("/growth/via.sym", &inode) == 0 &&
+                inode == created,
+                "the file did not land in the real directory");
+
+    /* A chain resolves; a self-loop hits the limit. */
+    TEST_ASSERT(jexfs3_symlink("b.sym", "/a.sym", &inode) == 0 &&
+                jexfs3_symlink("a.sym", "/b.sym", &inode) == 0,
+                "loop symlink creation failed");
+    TEST_ASSERT(jexfs3_lookup("/a.sym", &inode) == -ELOOP,
+                "a symlink loop did not return ELOOP");
+
+    /* Dangling targets are legal and readable; only resolution fails. */
+    TEST_ASSERT(jexfs3_symlink("nowhere", "/dangling", &inode) == 0,
+                "dangling symlink creation failed");
+    TEST_ASSERT(jexfs3_lookup("/dangling", &other) == -ENOENT,
+                "a dangling symlink resolved");
+    len = jexfs3_readlink("/dangling", buf, sizeof(buf));
+    TEST_ASSERT(len == 7 && memcmp(buf, "nowhere", 7) == 0,
+                "dangling symlink target is wrong");
+    TEST_ASSERT(jexfs3_verify() == 0, "verify failed after symlink set");
+
+    /* Rejections: taken name, empty target, a non-link, a missing path. */
+    TEST_ASSERT(jexfs3_symlink("x", "/hello.sym", NULL) == -EEXIST,
+                "creating over an existing name succeeded");
+    TEST_ASSERT(jexfs3_symlink("", "/empty.sym", NULL) == -EINVAL,
+                "an empty target was accepted");
+    TEST_ASSERT(jexfs3_readlink("/hello.txt", buf, sizeof(buf)) == -EINVAL,
+                "readlink accepted a regular file");
+    TEST_ASSERT(jexfs3_readlink("/missing", buf, sizeof(buf)) == -ENOENT,
+                "readlink of a missing path did not return ENOENT");
+
+    /* A hard link names the symlink itself, so readlink sees both names. */
+    TEST_ASSERT(jexfs3_link("/hello.sym", "/hello.sym2") == 0,
+                "hard-linking a symlink failed");
+    len = jexfs3_readlink("/hello.sym2", buf, sizeof(buf));
+    TEST_ASSERT(len == 9 && memcmp(buf, "hello.txt", 9) == 0,
+                "the second symlink name has the wrong target");
+    TEST_ASSERT(jexfs3_lookup("/hello.sym2", &other) == 0 && other == target,
+                "the second symlink name does not resolve");
+    TEST_ASSERT(jexfs3_unlink_file("/hello.sym2") == 0,
+                "unlinking one symlink name failed");
+    TEST_ASSERT(jexfs3_readlink("/hello.sym", buf, sizeof(buf)) == 9,
+                "the surviving symlink name was damaged");
+    TEST_ASSERT(jexfs3_verify() == 0,
+                "verify failed after symlink hard links");
+
+    /* The last name frees the target block and the inode. */
+    TEST_ASSERT(jexfs3_unlink_file("/hello.sym") == 0,
+                "unlinking the last symlink name failed");
+    TEST_ASSERT(jexfs3_lookup("/hello.sym", &other) == -ENOENT,
+                "the removed symlink still resolves");
+    TEST_ASSERT(jexfs3_verify() == 0, "verify failed after symlink unlink");
+    jexfs3_unmount();
+
+    TEST_ASSERT(jexfs3_mount(&dev) == 0, "symlink remount failed");
+    TEST_ASSERT(jexfs3_verify() == 0, "symlink verify after remount failed");
+    TEST_ASSERT(jexfs3_lookup("/growth/up.sym", &other) == 0 &&
+                other == target,
+                "a symlink was lost across a remount");
+    TEST_ASSERT(jexfs3_lookup("/dir.sym", &other) == 0,
+                "the directory symlink was lost across a remount");
+    jexfs3_unmount();
+
+    dev.write_block = NULL;
+    dev.flush = NULL;
+    TEST_ASSERT(jexfs3_mount(&dev) == 0, "read-only symlink mount failed");
+    TEST_ASSERT(jexfs3_symlink("hello.txt", "/ro.sym", NULL) == -EROFS,
+                "a read-only device accepted a symlink");
+    jexfs3_unmount();
+}
+
+/*
  * Directory lifecycle: creation writes "." and "..", raises the parent's
  * link count and survives a remount; removal refuses a non-empty
  * directory and returns the block and inode.
@@ -1555,6 +1802,9 @@ void register_jexfs3_tests(void)
     test_register("jexfs3_link",
                   "share one inode across names and free it on the last unlink",
                   test_jexfs3_link);
+    test_register("jexfs3_symlink",
+                  "create, resolve, read and unlink symbolic links",
+                  test_jexfs3_symlink);
     test_register("jexfs3_mkdir_rmdir",
                   "create and remove directories, refuse a non-empty one",
                   test_jexfs3_mkdir_rmdir);
