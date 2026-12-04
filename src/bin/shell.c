@@ -1055,6 +1055,8 @@ void help_command() {
     more_prompt(&hlp_line);
     terminal_writestring("  shutdown  - Power off JexOS\n");
     more_prompt(&hlp_line);
+    terminal_writestring("  panic     - Force a kernel panic (#UD) for testing\n");
+    more_prompt(&hlp_line);
     terminal_writestring("  tune      - Play the four-note JexOS jingle\n");
     more_prompt(&hlp_line);
     terminal_writestring("  sndtest   - Play a 4-note arpeggio through AC'97\n");
@@ -1635,6 +1637,14 @@ void execute_command() {
     else if (strcmp(shell_buffer, "reboot") == 0) reboot();
     else if (strcmp(shell_buffer, "shutdown") == 0) shutdown();
      else if (strcmp(shell_buffer, "poweroff") == 0) shutdown();
+    else if (strcmp(shell_buffer, "panic") == 0) {
+        terminal_writestring("panic: forcing an invalid opcode\n");
+        log_serial("panic: forcing an invalid opcode\n");
+        /* Deliberate #UD: the exception path owns the register dump,
+         * stack trace and halt, so this tests that path rather than
+         * stopping inside the shell itself. */
+        __asm__ volatile("ud2");
+    }
     else if (strcmp(shell_buffer, "mkcode") == 0) {
         const char* code = "int main() {\n  printf(\"Hello from JexFS Persistence!\\n\");\n  return 0;\n}";
         fs_create("hello.c"); int fd = fs_open("hello.c", 0); fs_write(fd, code, strlen(code)); fs_close(fd);
