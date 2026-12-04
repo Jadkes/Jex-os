@@ -278,13 +278,15 @@ define V3_FILL_GROWTH
 	done
 endef
 
-# Small image for the in-kernel journal replay test.  It has to fit in a
-# static buffer in the kernel (48 * 4 KB = 192 KB) and carries an 8-block
-# journal, which is enough for the two-block transaction the test logs.
+# Small image for the in-kernel journal and lifecycle tests.  It has to
+# fit in a static buffer in the kernel (64 * 4 KB = 256 KB) and carries an
+# 8-block journal, which is enough for the two-block transaction the test
+# logs; the spare blocks let the write tests create files, directories and
+# symlinks without rebuilding the image.
 V3_JOURNAL_TREE       = $(BUILD)/jexfs3-journal-tree
 V3_JOURNAL_TREE_STAMP = $(BUILD)/jexfs3-journal-tree.stamp
 V3_JOURNAL_IMAGE      = $(BUILD)/jexfs3-journal-test.img
-V3_JOURNAL_BLOCKS     ?= 48
+V3_JOURNAL_BLOCKS     ?= 64
 V3_JOURNAL_LOG        ?= 8
 
 # Read-only depth-2 fixture: 260 one-block extents need a root plus two
@@ -460,6 +462,13 @@ $(V3_TREE_STAMP): Makefile
 	$(Q)dd if=/dev/zero bs=1000 count=200 2>/dev/null | tr '\0' 'B' > $(V3_TREE)/inline.bin
 	$(Q)printf 'nested jexfs3\n' > $(V3_TREE)/dir/nested.txt
 	$(Q)printf 'deep jexfs3\n' > $(V3_TREE)/dir/sub/deep.txt
+	$(Q)ln -s nested.txt $(V3_TREE)/dir/nested.link
+	$(Q)ln -s ../hello.txt $(V3_TREE)/dir/up.link
+	$(Q)ln -s /hello.txt $(V3_TREE)/dir/abs.link
+	$(Q)ln -s sub $(V3_TREE)/dir/sub.link
+	$(Q)ln -s b.link $(V3_TREE)/dir/a.link
+	$(Q)ln -s nested.txt $(V3_TREE)/dir/b.link
+	$(Q)ln -s loop.link $(V3_TREE)/dir/loop.link
 	$(call V3_FILL_GROWTH,$(V3_TREE))
 	$(Q)touch $@
 

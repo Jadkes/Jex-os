@@ -22,12 +22,14 @@
 #include <stdarg.h>
 #include <dirent.h>
 #include <errno.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include "../src/include/jexfs3.h"
 #include "../src/include/jexfs3_journal.h"
 
 #define MAX_SRC 1024
 #define PATH_MAX_LEN 1024
+#define LINK_MAX_LEN 4096
 #define MAX_DEPTH 64
 #define MAX_REPORTED 40
 
@@ -452,6 +454,68 @@ static int check_data(const struct jexfs3_inode *inode, const char *path,
     return 0;
 }
 
+/*
+ * check_link_target - verify a symlink's stored target against its source.
+ *
+ * The target is ordinary inode data, so the crc check is the same; the
+ * source comparison uses readlink() because fopen() would follow the host
+ * symlink and compare the referent's bytes instead.
+ */
+static int check_link_target(const struct jexfs3_inode *inode,
+                             const char *path, const char *srcpath)
+{
+    char image_target[LINK_MAX_LEN + 1];
+    uint32_t crc = 0;
+    uint64_t left = inode->size;
+    uint32_t logical = 0;
+
+    if (inode->size > LINK_MAX_LEN) {
+        report("%s: symlink target too long (%llu bytes)", path,
+               (unsigned long long)inode->size);
+        return -1;
+    }
+
+    while (left > 0) {
+        uint32_t chunk = left < JEXFS3_BLOCK_SIZE
+                         ? (uint32_t)left : JEXFS3_BLOCK_SIZE;
+        uint32_t phys;
+        const uint8_t *blk;
+
+        if (bmap(inode, logical, &phys) != 0) {
+            report("%s: no extent for symlink block %u", path, logical);
+            return -1;
+        }
+        blk = block_ptr(phys);
+        memcpy(image_target + (inode->size - left), blk, chunk);
+        crc = jexfs3_crc32c(crc, blk, chunk);
+        left -= chunk;
+        logical++;
+    }
+    image_target[inode->size] = '\0';
+
+    if (crc != inode->data_crc) {
+        report("%s: symlink target crc %08x != inode %08x", path, crc,
+               inode->data_crc);
+        return -1;
+    }
+
+    if (srcpath) {
+        char host_target[LINK_MAX_LEN + 1];
+        ssize_t len = readlink(srcpath, host_target, sizeof(host_target));
+
+        if (len < 0 || len > LINK_MAX_LEN) {
+            report("%s: cannot read source symlink %s", path, srcpath);
+            return -1;
+        }
+        if ((uint64_t)len != inode->size ||
+            memcmp(image_target, host_target, (size_t)len) != 0) {
+            report("%s: symlink target differs from source", path);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int src_find(const char *rel)
 {
     for (uint32_t i = 0; i < src_count; i++)
@@ -514,8 +578,9 @@ static int scan_source(const char *dirpath, const char *rel)
         else
             snprintf(child_rel, sizeof(child_rel), "%s", ent->d_name);
 
-        if (stat(path, &st) != 0) {
-            report("stat %s failed", path);
+        /* lstat: a source symlink is one image entry, not its referent. */
+        if (lstat(path, &st) != 0) {
+            report("lstat %s failed", path);
             free(ent);
             continue;
         }
@@ -524,6 +589,16 @@ static int scan_source(const char *dirpath, const char *rel)
             scan_source(path, child_rel);
         } else if (S_ISREG(st.st_mode)) {
             add_src(child_rel, path, JEXFS3_DIRENT_FILE, (uint64_t)st.st_size);
+        } else if (S_ISLNK(st.st_mode)) {
+            char target[LINK_MAX_LEN + 1];
+            ssize_t len = readlink(path, target, sizeof(target));
+
+            if (len < 0 || len > LINK_MAX_LEN) {
+                report("readlink %s failed", path);
+                free(ent);
+                continue;
+            }
+            add_src(child_rel, path, JEXFS3_DIRENT_LINK, (uint64_t)len);
         } else {
             report("unsupported source file %s", path);
         }
@@ -587,7 +662,8 @@ static int check_dirent(uint32_t dir_index, uint32_t parent_index,
 
     uint16_t child_type = (uint16_t)(child.mode & JEXFS3_TYPE_MASK);
     uint8_t expected = child_type == JEXFS3_TYPE_DIR ? JEXFS3_DIRENT_DIR
-                                                     : JEXFS3_DIRENT_FILE;
+                       : child_type == JEXFS3_TYPE_LINK ? JEXFS3_DIRENT_LINK
+                                                        : JEXFS3_DIRENT_FILE;
     if (de->file_type != expected) {
         report("%s/%s: dirent type %u != inode type %u", parent_path, name,
                de->file_type, expected);
@@ -653,8 +729,14 @@ static int check_dirent(uint32_t dir_index, uint32_t parent_index,
         uint32_t blocks;
         if (check_inode_extents(&child, child_path, &blocks) != 0)
             return -1;
-        if (check_data(&child, child_path, s >= 0 ? src[s].path : NULL) != 0)
+        if (expected == JEXFS3_DIRENT_LINK) {
+            if (check_link_target(&child, child_path,
+                                  s >= 0 ? src[s].path : NULL) != 0)
+                return -1;
+        } else if (check_data(&child, child_path,
+                              s >= 0 ? src[s].path : NULL) != 0) {
             return -1;
+        }
         files_checked++;
     }
     return 0;
@@ -1120,8 +1202,8 @@ int main(int argc, char **argv)
         goto done;
 
     /* Link counts describe names, so compare them against the references
-     * the walk actually found.  A file needs one name per link; a
-     * directory has one parent name (none for the root). */
+     * the walk actually found.  A file or symlink needs one name per
+     * link; a directory has one parent name (none for the root). */
     for (uint32_t i = 0; i < sb.inode_count; i++) {
         if (!(img[(size_t)sb.inode_bitmap_start * JEXFS3_BLOCK_SIZE + i / 8]
               & (1u << (i % 8))))
@@ -1130,7 +1212,7 @@ int main(int argc, char **argv)
         struct jexfs3_inode inode;
         if (inode_read(i, &inode) != 0)
             continue;
-        if ((inode.mode & JEXFS3_TYPE_MASK) == JEXFS3_TYPE_FILE) {
+        if ((inode.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_DIR) {
             if (ref_counts[i] != inode.links)
                 report("inode %u: links %u, %u dirent(s)", i, inode.links,
                        ref_counts[i]);

@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <dirent.h>
 #include <errno.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include "../src/include/jexfs3.h"
 #include "jexfs3_image.h"
@@ -25,6 +26,7 @@
 #define MAX_NODES 1024
 #define PATH_MAX_LEN 1024
 #define NAME_MAX_LEN 256
+#define LINK_MAX_LEN JEXFS3_SYMLINK_MAX_BYTES
 
 /* Spare inodes let a mounted image create files without rebuilding it. */
 #define INODE_SPARE 16u
@@ -32,7 +34,8 @@
 struct node {
     char     name[NAME_MAX_LEN];
     char     rel[PATH_MAX_LEN];   /* path from image root, for the UUID */
-    char     src[PATH_MAX_LEN];
+    char     src[PATH_MAX_LEN];   /* host path used to read the contents */
+    char     link_target[LINK_MAX_LEN + 1]; /* symlink text, NUL-terminated */
     uint32_t parent;
     uint32_t inode;
     uint32_t links;
@@ -195,8 +198,11 @@ static int scan_dir(const char *srcpath, const char *rel, uint32_t parent)
             die("duplicate name in one directory (merged source roots?)");
 
         struct stat st;
-        if (stat(src, &st) != 0) {
-            fprintf(stderr, "Warning: stat %s failed (%s)\n", src, strerror(errno));
+        /* lstat, not stat: a symlink must become a symlink in the image,
+         * not a second copy of whatever it points at. */
+        if (lstat(src, &st) != 0) {
+            fprintf(stderr, "Warning: lstat %s failed (%s)\n", src,
+                    strerror(errno));
             free(ent);
             continue;
         }
@@ -208,8 +214,22 @@ static int scan_dir(const char *srcpath, const char *rel, uint32_t parent)
         } else if (S_ISREG(st.st_mode)) {
             add_node(ent->d_name, child_rel, src, parent,
                      JEXFS3_DIRENT_FILE, (uint64_t)st.st_size);
+        } else if (S_ISLNK(st.st_mode)) {
+            char target[LINK_MAX_LEN + 1];
+            ssize_t len = readlink(src, target, LINK_MAX_LEN + 1);
+
+            if (len < 0 || len > LINK_MAX_LEN) {
+                fprintf(stderr, "Warning: symlink %s has no usable target\n",
+                        src);
+                free(ent);
+                continue;
+            }
+            target[len] = '\0';
+            uint32_t idx = add_node(ent->d_name, child_rel, src, parent,
+                                    JEXFS3_DIRENT_LINK, (uint64_t)len);
+            memcpy(nodes[idx].link_target, target, (size_t)len + 1);
         } else {
-            fprintf(stderr, "Warning: skipping non-regular file %s\n", src);
+            fprintf(stderr, "Warning: skipping unsupported file %s\n", src);
         }
         free(ent);
     }
@@ -408,23 +428,31 @@ static void fill_file_data(struct node *file)
 
     file->data_start = alloc_blocks(blocks);
 
-    FILE *f = fopen(file->src, "rb");
-    if (!f)
-        die("cannot reopen source file");
+    FILE *f = NULL;
+    if (file->type != JEXFS3_DIRENT_LINK) {
+        f = fopen(file->src, "rb");
+        if (!f)
+            die("cannot reopen source file");
+    }
 
     uint32_t crc = 0;
     uint64_t left = file->size;
     for (uint32_t b = 0; b < blocks; b++) {
+        uint8_t *blk = block_ptr(file->data_start + b);
         size_t want = left < JEXFS3_BLOCK_SIZE ? (size_t)left : JEXFS3_BLOCK_SIZE;
-        size_t got = fread(block_ptr(file->data_start + b), 1, want, f);
-        if (got != want) {
+
+        memset(blk, 0, JEXFS3_BLOCK_SIZE);
+        if (file->type == JEXFS3_DIRENT_LINK) {
+            memcpy(blk, file->link_target + (file->size - left), want);
+        } else if (fread(blk, 1, want, f) != want) {
             fprintf(stderr, "Error: short read on %s\n", file->src);
             exit(1);
         }
-        crc = jexfs3_crc32c(crc, block_ptr(file->data_start + b), (uint32_t)got);
-        left -= got;
+        crc = jexfs3_crc32c(crc, blk, (uint32_t)want);
+        left -= want;
     }
-    fclose(f);
+    if (f)
+        fclose(f);
     file->data_crc = crc;
 
     uint32_t max_run = max_extent_blocks ? max_extent_blocks : 65535u;
@@ -650,7 +678,8 @@ int jexfs3_build_image(const char *output, uint32_t blocks,
                    n->rel, (unsigned long long)n->size, n->data_blocks,
                    n->ext_count,
                    n->ext_depth == 2 ? " (root+leaves)" :
-                   n->ext_depth == 1 ? " (leaf)" : "");
+                   n->ext_depth == 1 ? " (leaf)" :
+                   n->type == JEXFS3_DIRENT_LINK ? " (link)" : "");
         }
     }
 
@@ -660,12 +689,20 @@ int jexfs3_build_image(const char *output, uint32_t blocks,
         struct jexfs3_inode *inode = inode_ptr(n->inode);
 
         memset(inode, 0, JEXFS3_INODE_SIZE);
-        inode->mode = (uint16_t)((n->type == JEXFS3_DIRENT_DIR
-                                  ? JEXFS3_TYPE_DIR | JEXFS3_IRUSR | JEXFS3_IWUSR
-                                    | JEXFS3_IXUSR | JEXFS3_IRGRP | JEXFS3_IXGRP
-                                    | JEXFS3_IROTH | JEXFS3_IXOTH
-                                  : JEXFS3_TYPE_FILE | JEXFS3_IRUSR | JEXFS3_IWUSR
-                                    | JEXFS3_IRGRP | JEXFS3_IROTH));
+        if (n->type == JEXFS3_DIRENT_DIR)
+            inode->mode = (uint16_t)(JEXFS3_TYPE_DIR | JEXFS3_IRUSR |
+                                     JEXFS3_IWUSR | JEXFS3_IXUSR |
+                                     JEXFS3_IRGRP | JEXFS3_IXGRP |
+                                     JEXFS3_IROTH | JEXFS3_IXOTH);
+        else if (n->type == JEXFS3_DIRENT_LINK)
+            inode->mode = (uint16_t)(JEXFS3_TYPE_LINK | JEXFS3_IRUSR |
+                                     JEXFS3_IWUSR | JEXFS3_IXUSR |
+                                     JEXFS3_IRGRP | JEXFS3_IXGRP |
+                                     JEXFS3_IROTH | JEXFS3_IXOTH);
+        else
+            inode->mode = (uint16_t)(JEXFS3_TYPE_FILE | JEXFS3_IRUSR |
+                                     JEXFS3_IWUSR | JEXFS3_IRGRP |
+                                     JEXFS3_IROTH);
         inode->links = (uint16_t)n->links;
         inode->generation = 1;
         inode->size = n->size;
