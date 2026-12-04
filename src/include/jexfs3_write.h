@@ -145,7 +145,36 @@ int jexfs3_image_create_file(const struct jexfs3_superblock *sb,
                              uint32_t *inode_out);
 
 /**
- * jexfs3_image_unlink_file - remove a regular file from a directory.
+ * jexfs3_image_symlink - add a symbolic link to a directory.
+ *
+ * The target string is stored as the new inode's data, so a symlink uses
+ * the same extent map, data crc and ordered-write rule as a regular file.
+ * The data block is written and flushed before the inode record and the
+ * directory entry commit, so a crash leaves either no link or a complete
+ * one.  A parent without room for the entry is grown by one data block.
+ *
+ * @param sb Validated superblock
+ * @param io Block access and scratch allocation
+ * @param parent_inode Inode of the directory that receives the entry
+ * @param name Entry name, 1..JEXFS3_NAME_MAX bytes, no slash
+ * @param target Link target text, not NUL-terminated in the image
+ * @param target_len Target length in bytes
+ * @param inode_out Optional newly allocated inode number
+ * @return 0 on success, -EINVAL for an empty target, -ENAMETOOLONG for a
+ *         target above JEXFS3_SYMLINK_MAX_BYTES, -EEXIST when the name is
+ *         taken, -ENOENT when the parent inode is not in use, -ENOTDIR
+ *         when it is not a directory, -ENOSPC when no inode, block or
+ *         directory slot is free, -ENOSYS without a journal, -EROFS on a
+ *         read-only device, -EIO on failure
+ */
+int jexfs3_image_symlink(const struct jexfs3_superblock *sb,
+                         const struct jexfs3_write_io *io,
+                         uint32_t parent_inode, const char *name,
+                         const char *target, uint32_t target_len,
+                         uint32_t *inode_out);
+
+/**
+ * jexfs3_image_unlink_file - remove a file or symlink from a directory.
  *
  * The directory entry becomes a free entry.  When other hard links still
  * name the inode, only the link count falls and the data stays; on the
@@ -168,7 +197,7 @@ int jexfs3_image_unlink_file(const struct jexfs3_superblock *sb,
                              uint32_t parent_inode, const char *name);
 
 /**
- * jexfs3_image_link - add a second name for a regular file.
+ * jexfs3_image_link - add a second name for a file or symlink.
  *
  * The target inode keeps its data and extent blocks; only its link count
  * rises.  The new directory entry and the incremented inode record commit
@@ -179,7 +208,7 @@ int jexfs3_image_unlink_file(const struct jexfs3_superblock *sb,
  * @param io Block access and scratch allocation
  * @param parent_inode Directory that receives the new entry
  * @param name New entry name, 1..JEXFS3_NAME_MAX bytes, no slash
- * @param target_inode Existing regular file to link
+ * @param target_inode Existing file or symlink to link
  * @return 0 on success, -EEXIST when the name is taken, -ENOENT when the
  *         parent or target is not in use, -EISDIR when the target is a
  *         directory, -EMLINK when the count would overflow, -ENOSPC when

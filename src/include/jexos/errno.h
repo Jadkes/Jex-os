@@ -36,6 +36,7 @@ extern "C" {
 #define ENAMETOOLONG  36   /* File name too long */
 #define ENOSYS        38   /* Function not implemented */
 #define ENOTEMPTY     39   /* Directory not empty */
+#define ELOOP         40   /* Too many symbolic links encountered */
 
 /* ── IS_ERR / PTR_ERR helpers ── */
 

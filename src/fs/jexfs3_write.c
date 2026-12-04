@@ -1232,15 +1232,15 @@ static int adjust_dir_links(struct write_state *st, uint32_t dir_inode,
 }
 
 /*
- * adjust_file_links - add delta to a staged regular file's link count.
+ * adjust_nondir_links - add delta to a staged file or symlink link count.
  *
  * A hard link is just another dirent naming the inode; the record keeps
  * the count so unlink knows when the last name is gone.  The staged copy
  * is the authority, and its checksum is refreshed in place so a later
  * update to the same block does not have to know about this change.
  */
-static int adjust_file_links(struct write_state *st, uint32_t inode_index,
-                             int delta)
+static int adjust_nondir_links(struct write_state *st, uint32_t inode_index,
+                               int delta)
 {
     struct jexfs3_inode *record;
     uint32_t links;
@@ -1252,7 +1252,7 @@ static int adjust_file_links(struct write_state *st, uint32_t inode_index,
     if (jexfs3_crc_zeroed(record, JEXFS3_INODE_SIZE,
                           JEXFS3_INODE_CHECKSUM_OFF) != record->checksum)
         return -EINVAL;
-    if ((record->mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_FILE)
+    if ((record->mode & JEXFS3_TYPE_MASK) == JEXFS3_TYPE_DIR)
         return -EISDIR;
 
     links = record->links;
@@ -1308,9 +1308,14 @@ static int load_dir_inode(struct write_state *st, uint32_t index,
     return 0;
 }
 
-/* Load a regular file inode without staging its record. */
-static int load_file_inode(struct write_state *st, uint32_t index,
-                           struct jexfs3_inode *out)
+/*
+ * Load a non-directory inode without staging its record.
+ *
+ * Both regular files and symlinks are addressed this way; callers that
+ * only accept regular file data check the mode themselves.
+ */
+static int load_nondir_inode(struct write_state *st, uint32_t index,
+                             struct jexfs3_inode *out)
 {
     uint64_t byte_off = (uint64_t)index * JEXFS3_INODE_SIZE;
     uint32_t block = st->sb->inode_table_start +
@@ -1339,8 +1344,6 @@ static int load_file_inode(struct write_state *st, uint32_t index,
         return -EINVAL;
     if ((out->mode & JEXFS3_TYPE_MASK) == JEXFS3_TYPE_DIR)
         return -EISDIR;
-    if ((out->mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_FILE)
-        return -EINVAL;
     return 0;
 }
 
@@ -1640,7 +1643,7 @@ int jexfs3_image_write_file(const struct jexfs3_superblock *sb,
         goto out;
     }
 
-    rc = load_file_inode(&st, inode_index, &old);
+    rc = load_nondir_inode(&st, inode_index, &old);
     if (rc != 0)
         goto out;
     if (size == 0) {
@@ -1719,7 +1722,7 @@ int jexfs3_image_truncate_file(const struct jexfs3_superblock *sb,
     if (rc != 0)
         return rc;
 
-    rc = load_file_inode(&st, inode_index, &old);
+    rc = load_nondir_inode(&st, inode_index, &old);
     if (rc != 0)
         goto out;
 
@@ -1856,6 +1859,148 @@ out:
     return rc;
 }
 
+/*
+ * jexfs3_image_symlink - create a symbolic link holding a target string.
+ *
+ * The target is stored as ordinary inode data.  That reuses the extent
+ * map, data crc and ordered-write rule, so a symlink needs no special
+ * reader; only the mode and the dirent type tell it apart from a file.
+ * Targets are capped at JEXFS3_SYMLINK_MAX_BYTES because path resolution
+ * keeps an expanded path in one buffer of that size.
+ */
+int jexfs3_image_symlink(const struct jexfs3_superblock *sb,
+                         const struct jexfs3_write_io *io,
+                         uint32_t parent_inode, const char *name,
+                         const char *target, uint32_t target_len,
+                         uint32_t *inode_out)
+{
+    struct write_state st;
+    struct jexfs3_inode dir;
+    struct jexfs3_inode *record;
+    struct dir_slot slot;
+    uint8_t *dir_image = NULL;
+    uint32_t need;
+    uint32_t new_inode;
+    uint32_t data_start = 0;
+    uint32_t data_blocks;
+    uint32_t crc;
+    int grown = 0;
+    int rc;
+
+    if (!sb || !io || !io->read_block || !io->write_block ||
+        !io->alloc || !io->free)
+        return -EINVAL;
+    rc = check_name(name);
+    if (rc != 0)
+        return rc;
+    if (!target || target_len == 0)
+        return -EINVAL;
+    if (target_len > JEXFS3_SYMLINK_MAX_BYTES)
+        return -ENAMETOOLONG;
+    if (sb->journal_blocks < JEXFS3_JOURNAL_MIN_BLOCKS)
+        return -ENOSYS;
+    if (parent_inode >= sb->inode_count)
+        return -EINVAL;
+    if (sb->inode_bitmap_blocks == 0 || sb->inode_table_blocks == 0 ||
+        sb->block_bitmap_blocks == 0)
+        return -EINVAL;
+
+    rc = init_write_state(&st, sb, io);
+    if (rc != 0)
+        goto out;
+
+    rc = load_dir_inode(&st, parent_inode, &dir);
+    if (rc != 0)
+        goto out;
+    rc = load_inode_extents(&st, &dir, st.leaf);
+    if (rc != 0)
+        goto out;
+
+    need = dirent_len(name);
+    rc = dir_scan(&st, &dir, name, need, &slot);
+    if (rc != 0)
+        goto out;
+    if (slot.found_inode != 0) {
+        rc = -EEXIST;
+        goto out;
+    }
+
+    rc = inode_bitmap_first_free(&st, &new_inode);
+    if (rc != 0)
+        goto out;
+    if (!slot.has_slot) {
+        rc = dir_grow(&st, &dir, name, new_inode, JEXFS3_DIRENT_LINK,
+                      &slot, &dir_image);
+        if (rc != 0)
+            goto out;
+        grown = 1;
+    }
+
+    data_blocks = (uint32_t)blocks_for_size(target_len);
+    rc = alloc_run(&st, data_blocks, &data_start);
+    if (rc != 0)
+        goto out;
+
+    /* Ordered data: the target is durable before the inode names it. */
+    rc = write_data(&st, (const uint8_t *)target, target_len, data_start,
+                    data_blocks);
+    if (rc != 0)
+        goto out;
+
+    rc = inode_bitmap_stage(&st, new_inode, 1);
+    if (rc != 0)
+        goto out;
+    rc = claim_new_blocks(&st, data_start, data_blocks);
+    if (rc != 0)
+        goto out;
+
+    crc = data_crc((const uint8_t *)target, target_len);
+    rc = stage_inode_record(&st, new_inode, &record);
+    if (rc != 0)
+        goto out;
+    memset(record, 0, JEXFS3_INODE_SIZE);
+    record->mode = (uint16_t)(JEXFS3_TYPE_LINK | JEXFS3_IRUSR |
+                              JEXFS3_IWUSR | JEXFS3_IXUSR |
+                              JEXFS3_IRGRP | JEXFS3_IXGRP |
+                              JEXFS3_IROTH | JEXFS3_IXOTH);
+    record->links = 1;
+    record->generation = 1;
+    record->size = target_len;
+    record->blocks = data_blocks;
+    record->data_crc = crc;
+    build_inline_extents(record, data_start, data_blocks);
+    record->checksum = jexfs3_crc_zeroed(record, JEXFS3_INODE_SIZE,
+                                         JEXFS3_INODE_CHECKSUM_OFF);
+
+    if (!grown) {
+        rc = dir_add_entry(&st, &slot, new_inode, name,
+                           JEXFS3_DIRENT_LINK);
+        if (rc != 0)
+            goto out;
+        rc = stage_block(&st, slot.split_block, &dir_image);
+        if (rc != 0)
+            goto out;
+    }
+    rc = update_dir_record(&st, parent_inode, &dir, slot.split_block,
+                           dir_image);
+    if (rc != 0)
+        goto out;
+
+    if (st.staged_count > sb->journal_blocks - 3u) {
+        rc = -ENOSPC;
+        goto out;
+    }
+    rc = commit_metadata(&st);
+    if (rc == 0 && inode_out)
+        *inode_out = new_inode;
+
+out:
+    release_state(&st);
+    if (grown)
+        io->free(dir_image);
+    return rc;
+}
+
 int jexfs3_image_unlink_file(const struct jexfs3_superblock *sb,
                              const struct jexfs3_write_io *io,
                              uint32_t parent_inode, const char *name)
@@ -1902,7 +2047,7 @@ int jexfs3_image_unlink_file(const struct jexfs3_superblock *sb,
         goto out;
     }
 
-    rc = load_file_inode(&st, slot.found_inode, &victim);
+    rc = load_nondir_inode(&st, slot.found_inode, &victim);
     if (rc != 0)
         goto out;
 
@@ -1921,7 +2066,7 @@ int jexfs3_image_unlink_file(const struct jexfs3_superblock *sb,
      * data, extents and inode bit all belong to the surviving names, so
      * the transaction is just the removed dirent and the lower count. */
     if (victim.links > 1) {
-        rc = adjust_file_links(&st, slot.found_inode, -1);
+        rc = adjust_nondir_links(&st, slot.found_inode, -1);
         if (rc != 0)
             goto out;
     } else {
@@ -1966,6 +2111,7 @@ int jexfs3_image_link(const struct jexfs3_superblock *sb,
     struct jexfs3_inode target;
     struct dir_slot slot;
     uint8_t *dir_image = NULL;
+    uint8_t dirent_type;
     uint32_t need;
     int grown = 0;
     int rc;
@@ -2004,16 +2150,18 @@ int jexfs3_image_link(const struct jexfs3_superblock *sb,
         goto out;
     }
 
-    rc = load_file_inode(&st, target_inode, &target);
+    rc = load_nondir_inode(&st, target_inode, &target);
     if (rc != 0)
         goto out;
     if (target.links == 0 || target.links == 0xFFFFu) {
         rc = target.links == 0 ? -EINVAL : -EMLINK;
         goto out;
     }
+    dirent_type = (target.mode & JEXFS3_TYPE_MASK) == JEXFS3_TYPE_LINK
+                  ? JEXFS3_DIRENT_LINK : JEXFS3_DIRENT_FILE;
 
     if (!slot.has_slot) {
-        rc = dir_grow(&st, &dir, name, target_inode, JEXFS3_DIRENT_FILE,
+        rc = dir_grow(&st, &dir, name, target_inode, dirent_type,
                       &slot, &dir_image);
         if (rc != 0)
             goto out;
@@ -2022,13 +2170,12 @@ int jexfs3_image_link(const struct jexfs3_superblock *sb,
 
     /* Count the new name before the dirent that relies on it becomes
      * visible; both edits commit together, so neither can be seen alone. */
-    rc = adjust_file_links(&st, target_inode, 1);
+    rc = adjust_nondir_links(&st, target_inode, 1);
     if (rc != 0)
         goto out;
 
     if (!grown) {
-        rc = dir_add_entry(&st, &slot, target_inode, name,
-                           JEXFS3_DIRENT_FILE);
+        rc = dir_add_entry(&st, &slot, target_inode, name, dirent_type);
         if (rc != 0)
             goto out;
         rc = stage_block(&st, slot.split_block, &dir_image);
@@ -2398,11 +2545,12 @@ int jexfs3_image_rename(const struct jexfs3_superblock *sb,
         is_dir = 1;
         type = JEXFS3_DIRENT_DIR;
     } else if (rc == -ENOTDIR) {
-        rc = load_file_inode(&st, child_inode, &child);
+        rc = load_nondir_inode(&st, child_inode, &child);
         if (rc != 0)
             goto out;
         is_dir = 0;
-        type = JEXFS3_DIRENT_FILE;
+        type = (child.mode & JEXFS3_TYPE_MASK) == JEXFS3_TYPE_LINK
+               ? JEXFS3_DIRENT_LINK : JEXFS3_DIRENT_FILE;
     } else {
         goto out;
     }

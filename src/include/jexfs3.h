@@ -40,6 +40,9 @@
 #define JEXFS3_DIRENT_MIN         8u
 #define JEXFS3_ROOT_INODE         2u
 #define JEXFS3_NAME_MAX           255u
+#define JEXFS3_PATH_MAX           4096u
+#define JEXFS3_SYMLINK_MAX        40u
+#define JEXFS3_SYMLINK_MAX_BYTES  JEXFS3_PATH_MAX
 
 /* Feature flags.  An unknown incompat bit means "do not mount". */
 #define JEXFS3_FEATURE_INCOMPAT_EXTENTS 0x00000001u
@@ -63,6 +66,7 @@
 #define JEXFS3_TYPE_MASK          0xF000u
 #define JEXFS3_TYPE_FILE          0x8000u
 #define JEXFS3_TYPE_DIR           0x4000u
+#define JEXFS3_TYPE_LINK          0xA000u
 #define JEXFS3_IRUSR              0x0100u
 #define JEXFS3_IWUSR              0x0080u
 #define JEXFS3_IXUSR              0x0040u
@@ -75,6 +79,14 @@
 
 #define JEXFS3_DIRENT_FILE        1u
 #define JEXFS3_DIRENT_DIR         2u
+#define JEXFS3_DIRENT_LINK        3u
+
+/*
+ * A symbolic link stores its target as the inode's ordinary data, so the
+ * extents, data_crc and ordered-write rules are the same as for a regular
+ * file; only the mode and the dirent type differ.  The target is a byte
+ * string with no trailing NUL: inode.size is its length.
+ */
 
 /* Offsets of the checksum fields inside their structs. */
 #define JEXFS3_SB_CHECKSUM_OFF    108u
