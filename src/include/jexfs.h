@@ -74,7 +74,7 @@ struct jex_dir_entry {
 
 /** One directory entry as returned by jexfs_readdir(). */
 typedef struct jexfs_dirent {
-    uint16_t inode;                 /**< Child inode number. */
+    uint32_t inode;                 /**< Child inode number (v3 numbers are 32-bit). */
     uint8_t  type;                  /**< JEXFS_DIRENT_FILE or JEXFS_DIRENT_DIR. */
     uint32_t size;                  /**< Child size in bytes (0 for dirs). */
     char     name[JEXFS_NAME_MAX];  /**< NUL-terminated, truncated to fit. */
@@ -102,6 +102,12 @@ uint64_t jexfs_root_bytes(void);
  * @return JEXFS_ROOT_DISK, JEXFS_ROOT_MODULE, or JEXFS_ROOT_NONE.
  */
 int jexfs_root_source(void);
+
+/**
+ * jexfs_version - on-disk format of the mounted root.
+ * @return 3 for a v3 root, 2 for v2, 0 when nothing is mounted.
+ */
+int jexfs_version(void);
 void jexfs_lock(void);
 void jexfs_unlock(void);
 void jexfs_read_inode(uint32_t idx, struct jex_inode *inode);

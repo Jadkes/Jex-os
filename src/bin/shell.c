@@ -219,45 +219,28 @@ void shell_autocomplete() {
             }
         }
     } else {
-        /* Complete a filename from the current directory */
-        struct jex_inode dir_inode;
-        jexfs_lock();
-        jexfs_read_inode_raw(cwd_inode, &dir_inode);
-        uint8_t block_buf[BLOCK_SIZE];
+        /* Complete a filename from the current directory.  readdir() hides
+         * the on-disk layout and already skips "." and "..". */
+        jexfs_dirent_t entry;
+        uint32_t offset = 0;
+        int max_matches = (int)(sizeof(matches) / sizeof(matches[0]));
 
-        for (int b = 0; b < JEXFS_DIRECT_COUNT; b++) {
-            if (dir_inode.direct_blocks[b] == 0) continue;
-            read_block(dir_inode.direct_blocks[b], block_buf);
+        while (match_count < max_matches &&
+               jexfs_readdir(cwd_inode, &offset, &entry) == 1) {
+            size_t name_len = strlen(entry.name);
+            int slot = match_count;
 
-            uint32_t offset = 0;
-            while (offset < BLOCK_SIZE) {
-                struct jex_dir_entry *de = (struct jex_dir_entry *)(block_buf + offset);
-                if (de->inode == 0) break;
+            if (name_len > sizeof(tab_name_buf[0]) - 1)
+                name_len = sizeof(tab_name_buf[0]) - 1;
+            memcpy(tab_name_buf[slot], entry.name, name_len);
+            tab_name_buf[slot][name_len] = '\0';
 
-                uint16_t esz = sizeof(struct jex_dir_entry) + de->name_len;
-                if (offset + esz > BLOCK_SIZE) break;
-
-                /* Skip . and .. */
-                if (de->name_len == 1 && de->name[0] == '.') { offset += esz; continue; }
-                if (de->name_len == 2 && de->name[0] == '.' && de->name[1] == '.') { offset += esz; continue; }
-
-                /* Copy name to tab_name_buf */
-                uint16_t name_len = de->name_len;
-                if (name_len > 255) name_len = 255;
-                memcpy(tab_name_buf[match_count], de->name, name_len);
-                tab_name_buf[match_count][name_len] = '\0';
-
-                if (strncmp(tab_name_buf[match_count], shell_buffer + word_start, (size_t)word_len) == 0) {
-                    matches[match_count] = tab_name_buf[match_count];
-                    match_count++;
-                    if (match_count >= 32) break;
-                }
-
-                offset += esz;
+            if (strncmp(tab_name_buf[slot], shell_buffer + word_start,
+                        (size_t)word_len) == 0) {
+                matches[match_count] = tab_name_buf[slot];
+                match_count++;
             }
-            if (match_count >= 32) break;
         }
-        jexfs_unlock();
     }
 
     if (match_count == 1) {
@@ -1222,8 +1205,9 @@ static void format_size_str(uint32_t size, int human, char *out)
 /**
  * @brief List directory contents with flags.
  *
- * Supports -a (show hidden), -l (long format), -h (human-readable sizes).
- * Scans directories using variable-length jex_dir_entry format.
+ * Supports -a (accepted; readdir hides dot entries), -l (long format),
+ * -h (human-readable sizes).  Metadata and entries come through the VFS
+ * API, so the same code lists a v2 or v3 root.
  */
 static void do_ls(const char *arg)
 {
@@ -1258,110 +1242,56 @@ static void do_ls(const char *arg)
         }
     }
 
-    /* One lock across the entire listing: entry blocks and inode
-     * metadata are read raw so a concurrent create/remove cannot tear
-     * the output (or the walk) apart. */
-    jexfs_lock();
-    struct jex_inode dir_inode;
-    jexfs_read_inode_raw((uint32_t)target_inode, &dir_inode);
+    /* readdir() owns the locking and never reports "." or "..", so -a has
+     * nothing extra to reveal on either filesystem version. */
+    (void)show_all;
 
-    /* Check type */
-    if ((dir_inode.mode & JEXFS_TYPE_MASK) != JEXFS_TYPE_DIR) {
+    struct jex_inode target;
+    jexfs_stat(target_inode, &target);
+
+    if ((target.mode & JEXFS_TYPE_MASK) != JEXFS_TYPE_DIR) {
         /* Single file: show its info */
         char mode_str[12];
         char size_str[32];
-        format_mode_str(dir_inode.mode, mode_str);
-        format_size_str(dir_inode.size, human, size_str);
+        format_mode_str(target.mode, mode_str);
+        format_size_str(target.size, human, size_str);
         terminal_writestring(mode_str);
         terminal_writestring("  ");
         terminal_writestring(size_str);
         terminal_writestring("  ");
         terminal_writestring(p);
         terminal_writestring("\n");
-        jexfs_unlock();
         return;
     }
 
-    uint8_t block_buf[BLOCK_SIZE];
+    jexfs_dirent_t entry;
+    uint32_t offset = 0;
 
-    if (!long_fmt) {
-        /* Short format: names space-separated */
-        for (int b = 0; b < JEXFS_DIRECT_COUNT; b++) {
-            if (dir_inode.direct_blocks[b] == 0) continue;
-            read_block(dir_inode.direct_blocks[b], block_buf);
-
-            uint32_t offset = 0;
-            while (offset < BLOCK_SIZE) {
-                struct jex_dir_entry *de = (struct jex_dir_entry *)(block_buf + offset);
-                if (de->inode == 0) break;
-                if (offset + sizeof(struct jex_dir_entry) > BLOCK_SIZE) break;
-
-                uint16_t esz = sizeof(struct jex_dir_entry) + de->name_len;
-                if (offset + esz > BLOCK_SIZE) break;
-
-                int is_dot   = (de->name_len == 1 && de->name[0] == '.');
-                int is_dotdot = (de->name_len == 2 && de->name[0] == '.' && de->name[1] == '.');
-                if (!show_all && (is_dot || is_dotdot)) {
-                    offset += esz;
-                    continue;
-                }
-
-                /* Print name, append / for directories */
-                for (uint16_t i = 0; i < de->name_len; i++)
-                    terminal_putchar(de->name[i]);
-                if (de->file_type == JEXFS_DIRENT_DIR)
-                    terminal_putchar('/');
-                terminal_writestring("  ");
-
-                offset += esz;
-            }
+    while (jexfs_readdir((uint32_t)target_inode, &offset, &entry) == 1) {
+        if (!long_fmt) {
+            terminal_writestring(entry.name);
+            if (entry.type == JEXFS_DIRENT_DIR)
+                terminal_putchar('/');
+            terminal_writestring("  ");
+            continue;
         }
+
+        struct jex_inode child;
+        char mode_str[12];
+        char size_str[32];
+        jexfs_stat(entry.inode, &child);
+        format_mode_str(child.mode, mode_str);
+        format_size_str(child.size, human, size_str);
+        terminal_writestring(mode_str);
+        terminal_writestring("  ");
+        terminal_writestring(size_str);
+        terminal_writestring("  ");
+        terminal_writestring(entry.name);
         terminal_writestring("\n");
-    } else {
-        /* Long format: mode  size  name */
-        for (int b = 0; b < JEXFS_DIRECT_COUNT; b++) {
-            if (dir_inode.direct_blocks[b] == 0) continue;
-            read_block(dir_inode.direct_blocks[b], block_buf);
-
-            uint32_t offset = 0;
-            while (offset < BLOCK_SIZE) {
-                struct jex_dir_entry *de = (struct jex_dir_entry *)(block_buf + offset);
-                if (de->inode == 0) break;
-                if (offset + sizeof(struct jex_dir_entry) > BLOCK_SIZE) break;
-
-                uint16_t esz = sizeof(struct jex_dir_entry) + de->name_len;
-                if (offset + esz > BLOCK_SIZE) break;
-
-                int is_dot   = (de->name_len == 1 && de->name[0] == '.');
-                int is_dotdot = (de->name_len == 2 && de->name[0] == '.' && de->name[1] == '.');
-                if (!show_all && (is_dot || is_dotdot)) {
-                    offset += esz;
-                    continue;
-                }
-
-                /* Read entry inode for metadata */
-                struct jex_inode entry_inode;
-                jexfs_read_inode_raw(de->inode, &entry_inode);
-
-                char mode_str[12];
-                char size_str[32];
-                format_mode_str(entry_inode.mode, mode_str);
-                format_size_str(entry_inode.size, human, size_str);
-
-                terminal_writestring(mode_str);
-                terminal_writestring("  ");
-                terminal_writestring(size_str);
-                terminal_writestring("  ");
-
-                for (uint16_t i = 0; i < de->name_len; i++)
-                    terminal_putchar(de->name[i]);
-                terminal_writestring("\n");
-
-                offset += esz;
-            }
-        }
     }
-    jexfs_unlock();
+
+    if (!long_fmt)
+        terminal_writestring("\n");
 }
 
 
@@ -1507,7 +1437,11 @@ void execute_command() {
             path[--trim_len] = '\0';
 
         if (*path == '\0' || strcmp(path, "/") == 0) {
-            cwd_inode = 1;
+            /* Resolve the root through the filesystem: v2 uses inode 1,
+             * v3 uses a different number. */
+            int root = jexfs_open("/");
+            if (root >= 0)
+                cwd_inode = (uint32_t)root;
             strcpy(shell_cwd, "/");
         } else if (strcmp(path, ".") == 0) {
             /* Nothing to resolve; appending "/." would desync the prompt. */

@@ -194,7 +194,7 @@ static void test_jexfs_readdir(void)
     jexfs_dirent_t entry;
     int saw_a = 0, saw_b = 0, saw_dot = 0, rc;
     uint32_t seen_size = 0;
-    uint16_t seen_inode = 0;
+    uint32_t seen_inode = 0;
 
     while ((rc = jexfs_readdir((uint32_t)root, &offset, &entry)) == 1) {
         if (strcmp(entry.name, name_a) == 0) {
@@ -216,7 +216,7 @@ static void test_jexfs_readdir(void)
     TEST_ASSERT(saw_a && saw_b, "readdir missed a created entry");
     TEST_ASSERT(!saw_dot, "readdir returned dot entries");
     TEST_ASSERT(seen_size == payload_len, "readdir size wrong");
-    TEST_ASSERT(seen_inode == (uint16_t)file_a, "readdir inode wrong");
+    TEST_ASSERT(seen_inode == (uint32_t)file_a, "readdir inode wrong");
 }
 
 void register_jexfs_tests(void)

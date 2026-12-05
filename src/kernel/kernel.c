@@ -109,22 +109,26 @@ static void print_banner(void)
      * 64 MB now and usually backed by the disk, not a RAM module. */
     uint64_t fs_bytes = jexfs_root_bytes();
     int fs_source = jexfs_root_source();
+    int fs_version = jexfs_version();
+    const char *fs_name = fs_version == 3 ? "JexFS v3"
+                        : fs_version == 2 ? "JexFS v2"
+                        : "JexFS";
     const char *fs_backing = fs_source == JEXFS_ROOT_DISK ? "disk"
                            : fs_source == JEXFS_ROOT_MODULE ? "RAM module"
                            : "unmounted";
 
     if (fs_bytes >= 1024u * 1024u &&
         (fs_bytes & ((1024u * 1024u) - 1u)) == 0)
-        snprintf(buf, sizeof(buf), "FS: JexFS v2, %u MB (%s)\n",
+        snprintf(buf, sizeof(buf), "FS: %s, %u MB (%s)\n", fs_name,
                  (unsigned)(fs_bytes >> 20), fs_backing);
     else if (fs_bytes)
-        snprintf(buf, sizeof(buf), "FS: JexFS v2, %u KB (%s)\n",
+        snprintf(buf, sizeof(buf), "FS: %s, %u KB (%s)\n", fs_name,
                  (unsigned)(fs_bytes >> 10), fs_backing);
     else
-        snprintf(buf, sizeof(buf), "FS: JexFS v2, unmounted\n");
+        snprintf(buf, sizeof(buf), "FS: %s, unmounted\n", fs_name);
     terminal_writestring(buf);
 
-    pr_serial("sys: fs JexFS v2 %u KB (%s), shell starting\n",
+    pr_serial("sys: fs %s %u KB (%s), shell starting\n", fs_name,
               (unsigned)(fs_bytes >> 10), fs_backing);
     terminal_writestring("\n");
 }

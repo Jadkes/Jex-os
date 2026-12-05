@@ -16,6 +16,9 @@
 
 #define pr_fmt(fmt) "[JEXFS] " fmt
 #include "jexfs.h"
+#include "jexfs3_dev.h"
+#include "jexfs3_root.h"
+#include "jexfs3.h"
 #include "ide.h"
 #include "multiboot.h"
 #include "kernel/printk.h"
@@ -85,12 +88,25 @@ static int jexfs_mounted = 0;
 uint32_t cwd_inode = 1;
 
 /*
+ * Root format dispatch.  The public API in this file keeps its v2 shape;
+ * when the mounted root is v3 every entry point forwards to jexfs3root_*.
+ * Exactly one format is live at a time.
+ */
+static int root_is_v3;
+
+/* v3 image discovered in a GRUB module, mounted after IRQs are enabled. */
+static uint8_t *v3_module_base;
+static uint32_t v3_module_bytes;
+
+/*
  * Boot banner facts: report the mounted image's real size and backing
  * store instead of a constant, so a disk mount no longer claims to be a
  * 4 MB RAM rootfs.
  */
 uint64_t jexfs_root_bytes(void)
 {
+    if (root_is_v3)
+        return jexfs3_dev_root_bytes();
     if (!jexfs_mounted || sb.total_blocks == 0)
         return 0;
     return (uint64_t)sb.total_blocks * BLOCK_SIZE;
@@ -98,9 +114,26 @@ uint64_t jexfs_root_bytes(void)
 
 int jexfs_root_source(void)
 {
+    if (root_is_v3) {
+        switch (jexfs3_dev_root_source()) {
+        case JEXFS3_ROOT_DISK:
+            return JEXFS_ROOT_DISK;
+        case JEXFS3_ROOT_MODULE:
+            return JEXFS_ROOT_MODULE;
+        default:
+            return JEXFS_ROOT_NONE;
+        }
+    }
     if (!jexfs_mounted)
         return JEXFS_ROOT_NONE;
     return ramdisk_base ? JEXFS_ROOT_MODULE : JEXFS_ROOT_DISK;
+}
+
+int jexfs_version(void)
+{
+    if (root_is_v3)
+        return 3;
+    return jexfs_mounted ? 2 : 0;
 }
 
 static int jexfs_add_dirent(uint32_t dir_ino, uint16_t entry_ino,
@@ -208,6 +241,10 @@ static void jexfs_free_inode(uint32_t idx)
  */
 void jexfs_read_inode_raw(uint32_t idx, struct jex_inode *inode)
 {
+    if (root_is_v3) {
+        jexfs3root_stat(idx, inode);
+        return;
+    }
     if (idx >= sb.total_inodes) {
         memset(inode, 0, sizeof(*inode));
         return;
@@ -1029,23 +1066,46 @@ void jexfs_mount_persistence(void)
 
     if (ide_identify(&total_sectors) < 0) {
         pr_info("No disk found, rootfs stays %s\n",
-                ramdisk_base ? "in the module" : "unmounted");
-        return;
-    }
+                v3_module_base ? "on the v3 module"
+                               : ramdisk_base ? "in the module" : "unmounted");
+    } else {
+        /* A v3 image wins over v2 on the same drive: raw at LBA 0
+         * (`make run`) or appended after a delivery ISO. */
+        if (jexfs3_dev_mount_probe(v3_module_bytes, total_sectors) == 0) {
+            root_is_v3 = 1;
+            jexfs_mounted = 0;
+            jexfs_release_module();
+            ramdisk_base = NULL;
+            cwd_inode = JEXFS3_ROOT_INODE;
+            return;
+        }
 
-    /* Raw JexFS at the start of the drive (`make run`). */
-    if (jexfs_mount_disk(0, 0, total_sectors) == 0) {
-        jexfs_release_module();
-        return;
-    }
-
-    /* Delivery images append the rootfs after the ISO. */
-    if (ramdisk_blocks && total_sectors > ramdisk_blocks * 2) {
-        uint32_t tail = total_sectors - ramdisk_blocks * 2;
-        if (jexfs_mount_disk(tail, ramdisk_blocks, total_sectors) == 0) {
+        /* Raw JexFS v2 at the start of the drive (`make run`). */
+        if (jexfs_mount_disk(0, 0, total_sectors) == 0) {
             jexfs_release_module();
             return;
         }
+
+        /* Delivery images append the rootfs after the ISO. */
+        if (ramdisk_blocks && total_sectors > ramdisk_blocks * 2) {
+            uint32_t tail = total_sectors - ramdisk_blocks * 2;
+            if (jexfs_mount_disk(tail, ramdisk_blocks, total_sectors) == 0) {
+                jexfs_release_module();
+                return;
+            }
+        }
+    }
+
+    /* No usable disk image.  A v3 module is mounted here, after IRQs are
+     * on, because mounting may journal-replay and write. */
+    if (!ramdisk_base && v3_module_base &&
+        jexfs3_dev_mount_module(v3_module_base, v3_module_bytes) == 0) {
+        root_is_v3 = 1;
+        jexfs_mounted = 0;
+        cwd_inode = JEXFS3_ROOT_INODE;
+        pr_info("Root is JexFS v3 from module @ 0x%08x, %u bytes\n",
+                (uint32_t)v3_module_base, v3_module_bytes);
+        return;
     }
 
     if (ramdisk_base)
@@ -1058,15 +1118,25 @@ void jexfs_mount_persistence(void)
 void jexfs_init(void)
 {
     mutex_init(&fs_lock, "jexfs");
-    pr_info("Mounting JexFS v2...\n");
+    pr_info("Mounting JexFS...\n");
 
     /* A GRUB-loaded multiboot module carries the root image in RAM.
-     * Probe each module for a valid superblock; the disk is tried later,
-     * from process context, because IDE reads sleep on a mutex. */
+     * Probe each module for a v3 superblock first, then v2; the disk is
+     * tried later, from process context, because IDE reads sleep. */
     if (g_mboot_info->flags & (1 << 3)) {
         multiboot_module_t *mod = (multiboot_module_t *)g_mboot_info->mods_addr;
         for (uint32_t i = 0; i < g_mboot_info->mods_count; i++, mod++) {
             uint32_t size = mod->end - mod->start;
+            if (jexfs3_dev_probe((void *)mod->start, size)) {
+                if (!v3_module_base) {
+                    v3_module_base = (uint8_t *)mod->start;
+                    v3_module_bytes = size;
+                    pr_info("v3 root image from module @ 0x%08x, %u bytes\n",
+                            mod->start, size);
+                }
+                /* One rootfs module; the v3 image wins over any v2 one. */
+                break;
+            }
             if (size < 2 * BLOCK_SIZE)
                 continue;
             struct jex_superblock *probe =
@@ -1092,7 +1162,10 @@ void jexfs_init(void)
     /* Without a module the rootfs may live on the disk, but IDE reads
      * sleep and this runs from an initcall, so defer the mount. */
     if (!ramdisk_base) {
-        pr_info("No module root image, disk mount deferred\n");
+        if (v3_module_base)
+            pr_info("v3 module root deferred until IRQs are on\n");
+        else
+            pr_info("No module root image, disk mount deferred\n");
         return;
     }
 
@@ -1122,6 +1195,10 @@ void jexfs_init(void)
 
 void jexfs_read_inode(uint32_t idx, struct jex_inode *inode)
 {
+    if (root_is_v3) {
+        jexfs3root_stat(idx, inode);
+        return;
+    }
     mutex_lock(&fs_lock);
     jexfs_read_inode_raw(idx, inode);
     mutex_unlock(&fs_lock);
@@ -1130,6 +1207,10 @@ void jexfs_read_inode(uint32_t idx, struct jex_inode *inode)
 
 void jexfs_write_inode(uint32_t idx, struct jex_inode *inode)
 {
+    /* v3 metadata is written through the driver's journaled primitives,
+     * never by handing back a whole inode; nothing calls this on v3. */
+    if (root_is_v3)
+        return;
     mutex_lock(&fs_lock);
     write_inode_nolock(idx, inode);
     mutex_unlock(&fs_lock);
@@ -1138,6 +1219,10 @@ void jexfs_write_inode(uint32_t idx, struct jex_inode *inode)
 
 void jexfs_stat(int inode_idx, struct jex_inode *inode)
 {
+    if (root_is_v3) {
+        jexfs3root_stat((uint32_t)inode_idx, inode);
+        return;
+    }
     mutex_lock(&fs_lock);
     jexfs_stat_nolock(inode_idx, inode);
     mutex_unlock(&fs_lock);
@@ -1146,6 +1231,8 @@ void jexfs_stat(int inode_idx, struct jex_inode *inode)
 
 int jexfs_open(const char *name)
 {
+    if (root_is_v3)
+        return jexfs3root_open(cwd_inode, name);
     mutex_lock(&fs_lock);
     int ret = open_nolock(name);
     mutex_unlock(&fs_lock);
@@ -1155,6 +1242,8 @@ int jexfs_open(const char *name)
 
 int jexfs_read(int inode_idx, void *buffer, uint32_t size, uint32_t offset)
 {
+    if (root_is_v3)
+        return jexfs3root_read((uint32_t)inode_idx, buffer, size, offset);
     mutex_lock(&fs_lock);
     int ret = jexfs_read_nolock(inode_idx, buffer, size, offset);
     mutex_unlock(&fs_lock);
@@ -1164,6 +1253,8 @@ int jexfs_read(int inode_idx, void *buffer, uint32_t size, uint32_t offset)
 
 int jexfs_write(int inode_idx, const void *buffer, uint32_t size, uint32_t offset)
 {
+    if (root_is_v3)
+        return jexfs3root_write((uint32_t)inode_idx, buffer, size, offset);
     mutex_lock(&fs_lock);
     int ret = jexfs_write_nolock(inode_idx, buffer, size, offset);
     mutex_unlock(&fs_lock);
@@ -1173,6 +1264,8 @@ int jexfs_write(int inode_idx, const void *buffer, uint32_t size, uint32_t offse
 
 int jexfs_create(const char *name)
 {
+    if (root_is_v3)
+        return jexfs3root_create(cwd_inode, name);
     mutex_lock(&fs_lock);
     int ret = jexfs_create_nolock(name);
     mutex_unlock(&fs_lock);
@@ -1182,6 +1275,8 @@ int jexfs_create(const char *name)
 
 int jexfs_mkdir(const char *name)
 {
+    if (root_is_v3)
+        return jexfs3root_mkdir(cwd_inode, name);
     mutex_lock(&fs_lock);
     int ret = jexfs_mkdir_nolock(name);
     mutex_unlock(&fs_lock);
@@ -1191,6 +1286,8 @@ int jexfs_mkdir(const char *name)
 
 int jexfs_remove(const char *name)
 {
+    if (root_is_v3)
+        return jexfs3root_remove(cwd_inode, name);
     mutex_lock(&fs_lock);
     int ret = jexfs_remove_nolock(name);
     mutex_unlock(&fs_lock);
@@ -1200,6 +1297,8 @@ int jexfs_remove(const char *name)
 
 int jexfs_rename(const char *old_name, const char *new_name)
 {
+    if (root_is_v3)
+        return jexfs3root_rename(cwd_inode, old_name, new_name);
     mutex_lock(&fs_lock);
     int ret = jexfs_rename_nolock(old_name, new_name);
     mutex_unlock(&fs_lock);
@@ -1209,6 +1308,8 @@ int jexfs_rename(const char *old_name, const char *new_name)
 
 int jexfs_get_size(int inode_idx)
 {
+    if (root_is_v3)
+        return jexfs3root_get_size((uint32_t)inode_idx);
     mutex_lock(&fs_lock);
     int ret = jexfs_get_size_nolock(inode_idx);
     mutex_unlock(&fs_lock);
@@ -1218,6 +1319,10 @@ int jexfs_get_size(int inode_idx)
 
 void jexfs_list_dir(uint32_t inode_idx)
 {
+    if (root_is_v3) {
+        jexfs3root_list_dir(inode_idx);
+        return;
+    }
     mutex_lock(&fs_lock);
     jexfs_list_dir_nolock(inode_idx);
     mutex_unlock(&fs_lock);
@@ -1225,6 +1330,8 @@ void jexfs_list_dir(uint32_t inode_idx)
 
 int jexfs_readdir(uint32_t dir_inode, uint32_t *offset, jexfs_dirent_t *out)
 {
+    if (root_is_v3)
+        return jexfs3root_readdir(dir_inode, offset, out);
     mutex_lock(&fs_lock);
     int ret = jexfs_readdir_nolock(dir_inode, offset, out);
     mutex_unlock(&fs_lock);
