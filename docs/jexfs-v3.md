@@ -12,8 +12,10 @@ kernel and the host verifier, and deterministic crash simulation.  Phase
 2b adds the writable kernel path: block allocation, ordered data writes
 and a journaled metadata transaction that replaces an existing file.
 Phase 2c adds file creation and unlinking, including inode allocation and
-the free-entry form of a directory entry.  Images may still carry no
-journal, in which case they remain read-only.
+the free-entry form of a directory entry.  Phase 2h adds hard links, and
+phase 2i adds symbolic links, storing the target as ordinary inode data so
+the extent, checksum and allocation rules apply unchanged.  Images may
+still carry no journal, in which case they remain read-only.
 
 ## Block layout
 
@@ -84,7 +86,7 @@ superblock to match the primary byte-for-byte.
 
 | Offset | Field | Notes |
 |---:|---|---|
-| 0 | `mode` | POSIX type nibble (`0x8000` file, `0x4000` dir) + permissions |
+| 0 | `mode` | POSIX type nibble (`0x8000` file, `0x4000` dir, `0xA000` symlink) + permissions |
 | 2 | `links` | Files: number of names.  Directories: 2 + subdirectories |
 | 4 | `uid`, `gid` | 16 bits each |
 | 8 | `flags` | Reserved, 0 |
@@ -154,7 +156,7 @@ struct jexfs3_dirent {
     uint32_t inode;
     uint16_t rec_len;    /* distance to the next entry */
     uint8_t  name_len;
-    uint8_t  file_type;  /* 1 = file, 2 = directory */
+    uint8_t  file_type;  /* 1 = file, 2 = directory, 3 = symlink */
     char     name[];
 };
 ```
@@ -210,6 +212,39 @@ Any directory write drops the index: `update_dir_record()` clears
 `inode->blocks`.  This keeps the writer simple — it never has to maintain
 a sorted or chained index — at the cost of one index rebuild (by the next
 `mkjexfs3`) after a directory changes.
+
+## Symbolic links
+
+A symbolic link is a normal inode whose type is `JEXFS3_TYPE_LINK` (`0xA000`)
+and whose data is the target path: `size` is the target length in bytes,
+`data_crc` covers exactly those bytes, and the extents name the block or
+blocks that hold the text.  There is no trailing NUL and the reserved area
+of the inode is not used, so the ordinary read, extent, checksum and
+allocation rules apply unchanged.  The dirent type is `3`.
+
+A link's `links` count is the number of dirents that name it, exactly like
+a regular file, so a second hard link to a symlink shares one target block
+and the last unlink frees it.
+
+Resolution follows a link wherever the path is traversed:
+
+- `jexfs3_lookup()` follows every component, including the final one, so a
+  path through a link reaches the referent.
+- `jexfs3_readlink()` and `jexfs3_link()` follow intermediate links but not
+  the final one: they act on the link itself.
+- A relative target resolves against the directory that holds the link; an
+  absolute target restarts at the root.
+- The expanded path is capped at `JEXFS3_PATH_MAX` (4096) bytes, and a
+  chain is capped at `JEXFS3_SYMLINK_MAX` (40) links, after which
+  resolution fails with `-ELOOP`.
+- A target is 1..4096 bytes (`JEXFS3_SYMLINK_MAX_BYTES`);
+  `jexfs3_symlink()` rejects an empty one and the reader refuses to resolve
+  one.
+
+`mkjexfs3` reads a source symlink with `lstat()` and `readlink()` and packs
+the target text instead of the referent.  `jexfsck3` recomputes the
+target's crc, rejects a target over 4096 bytes and, given the source tree,
+compares the stored text with `readlink()` on the host link.
 
 ## Checksums
 
@@ -338,11 +373,16 @@ Creation and unlinking share the same staging rules:
   names.  On the last name it returns the file's data and extent blocks to
   the block bitmap and clears the inode-bitmap bit as well.  The inode
   record is left on disk; a clear bitmap bit means it is not in use.
-- Linking adds a dirent for an existing regular file without copying its
-  data: the new entry and the incremented `links` field commit together,
-  so a crash leaves one name or two, never a name whose count disagrees.
-  Directories are rejected with `-EISDIR`, a taken name with `-EEXIST`,
-  and a count already at 65535 with `-EMLINK`.
+- Linking adds a dirent for an existing regular file or symlink without
+  copying its data: the new entry and the incremented `links` field commit
+  together, so a crash leaves one name or two, never a name whose count
+  disagrees.  Directories are rejected with `-EISDIR`, a taken name with
+  `-EEXIST`, and a count already at 65535 with `-EMLINK`.
+- Creating a symbolic link writes the target text into a fresh data block,
+  flushes it, then commits the inode, its inode-bitmap bit and the parent
+  dirent together.  The target is not followed while the link is created or
+  removed: unlinking uses the same counted rule as a file, keeping the
+  target block while another name survives and freeing it with the last.
 - If the parent has no free entry and no used entry with enough unused
   tail, `dir_grow` appends one data block.  Its first dirent covers the
   whole block and holds the new name; the block is written and flushed
@@ -392,7 +432,8 @@ or a parent directory in another inode-table block) fails with `-ENOSPC`.
 ```
 
 `mkjexfs3` merges one or more source directories into the image root and
-packs regular files and directories.  `--split=N` caps each extent at N
+packs regular files, directories and symbolic links (the target text, not
+the referent).  `--split=N` caps each extent at N
 blocks, which is how the test image gets a file with five extents and a
 leaf block; production images leave it unset so files are one extent when
 possible.  `--journal=N` reserves N blocks (0, or at least 4) and writes
@@ -410,19 +451,20 @@ v2 image at 1 KB/block becomes a 64 MiB v3 image at 4 KB/block), gets a
 64-block journal by default, and can carry hash indexes with `--hash`.
 `--tree DIR` keeps the extracted tree; without it a temporary tree is
 removed after the build.  Handing that tree to `jexfsck3` verifies every
-converted file byte-for-byte, so `make check-convert` converts `jexos.img`
-and checks the result in one step.  Mode bits, uid/gid and timestamps use
+converted file byte-for-byte, so `make check-convert` builds the
+test-flavor v2 image (the one build that stays v2 after the flip) and
+checks the result in one step.  Mode bits, uid/gid and timestamps use
 the builder defaults — the converter's contract is the tree and contents.
 
 `jexfsck3` validates both superblocks, the layout, every used inode and
 extent checksum, coverage and bounds, directory chains and link counts,
 the inode and block bitmaps, and each file's data crc.  Given the same
-source directories, it also compares every file byte-for-byte and reports
-missing or extra entries.  A pending transaction is reported, not
-applied, unless `--replay` is given; replay calls the same code the
-kernel uses at mount.
+source directories, it also compares every file and every symlink target
+byte-for-byte and reports missing or extra entries.  A pending transaction
+is reported, not applied, unless `--replay` is given; replay calls the same
+code the kernel uses at mount.
 
-`j3crash` runs ten scenarios.  First it logs a two-block transaction
+`j3crash` runs twelve scenarios.  First it logs a two-block transaction
 (a generation bump written to both superblock copies), then replays every
 truncation point of it against a scratch copy.  Each prefix stands for a
 crash boundary; every resulting image must hold either the old generation
@@ -487,10 +529,16 @@ two-name image and crashes an unlink that drops one of them.  Every budget
 must replay to exactly one name with a count of one or two names with a
 count of two, and the data must be byte-identical in both outcomes.
 
+A twelfth scenario creates a symlink whose target is inode data, then
+builds the one-link image and crashes the unlink.  Every budget must replay
+to no link or the complete link with its exact target, and the target's
+block must return to the bitmap when the last name goes.
+
 `make check-v3` builds the test trees and images and runs the verifier
 over each.  `make crash-sim` runs `j3crash` over the main image, the
 depth-2 image with `--depth2` and the hash image with `--hash`, writes all
-crash images, and runs the full verifier with `--replay` over each one.
+crash images, and runs the full verifier with `--replay` over each of the
+246 resulting images (221 main, 11 depth-2, 14 hash).
 `make FLAVOR=test run-test` packs four images into the v2 test rootfs:
 `/jexfs3.img` (the extent test), `/jexfs3-journal.img` (a 48-block
 image with an 8-block journal), `/jexfs3-deep.img` (260 one-block
@@ -516,7 +564,10 @@ directory, verifies the appended block through `readdir` and a remount,
 then frees the whole tree again.  The last renames a file in place and
 into another directory, forces a rename that has to grow its directory,
 moves a directory and checks its `..`, rejects a cycle and verifies after
-remount.
+remount.  A symlink test resolves relative, parent-relative, absolute,
+directory and chained targets, checks `readlink` truncation and `-ELOOP`,
+and confirms the symlink dirent type; the writable test creates links,
+remounts, and reads the targets back.
 
 ## Kernel API
 
@@ -525,6 +576,8 @@ remount.
 - `jexfs3_mount(dev)` / `jexfs3_unmount()` / `jexfs3_mounted()`
 - `jexfs3_superblock(out)`
 - `jexfs3_lookup(path, &inode)`
+- `jexfs3_lookup_at(base, path, &inode)`
+- `jexfs3_get_inode(index, &out)`
 - `jexfs3_read_file(inode, buf, size, offset)`
 - `jexfs3_replace_file(inode, buf, size)`
 - `jexfs3_write_file(inode, buf, size, offset)`
@@ -532,6 +585,8 @@ remount.
 - `jexfs3_create_file(path, &inode)`
 - `jexfs3_unlink_file(path)`
 - `jexfs3_link(target_path, new_path)`
+- `jexfs3_symlink(target, path, &inode)`
+- `jexfs3_readlink(path, buf, size)`
 - `jexfs3_create_dir(path, &inode)`
 - `jexfs3_unlink_dir(path)`
 - `jexfs3_rename(old_path, new_path)`
@@ -547,18 +602,54 @@ validates both superblocks, replays a committed transaction (re-reading
 and revalidating the superblock afterwards, since a transaction can
 rewrite it), then checks the root inode.  `jexfs3_verify()` walks every
 allocated inode, recomputes its data crc, checks dirent chains and child
-types, requires each regular file's link count to equal its number of
-names, and confirms every allocated inode is reachable from the root.
+types, requires each regular file's and symlink's link count to equal its
+number of names, and confirms every allocated inode is reachable from the
+root.
 
 `src/include/jexfs3_journal.h` exposes the shared journal API
 (`check`, `replay`, `write`, `clear`) used by the kernel, `jexfsck3` and
 `j3crash`.  `src/include/jexfs3_write.h` exposes the shared image writer
 (`jexfs3_image_replace_file`, `jexfs3_image_write_file`,
 `jexfs3_image_create_file`, `jexfs3_image_unlink_file`,
-`jexfs3_image_link`, `jexfs3_image_create_dir`,
+`jexfs3_image_link`, `jexfs3_image_symlink`, `jexfs3_image_create_dir`,
 `jexfs3_image_unlink_dir`) used by the kernel wrapper and `j3crash`.
 One implementation of each rule means the verifier cannot accept a
 transaction the kernel would reject.
+
+## Live v3 root
+
+`src/fs/jexfs3_dev.c` turns the media-agnostic driver into a bootable
+root: a GRUB module and the primary IDE master both implement the block
+callbacks.  The module path is usable from an initcall because it only
+touches RAM; the disk path sleeps on the IDE mutex and is deferred to the
+process context of `jexfs_mount_persistence()`.  Each v3 block is eight
+512-byte sectors, and the adapter reports the image size (not the drive
+size) as `media_bytes`, which is what the superblock check compares.
+
+`src/fs/jexfs3_root.c` adapts the driver to the v2-shaped API the shell,
+VFS and apps already use.  Names are resolved against an explicit base
+directory; a relative path is made absolute by walking `..` to the root
+and recovering each component's name from its parent.  The adapter
+mirrors v2 semantics: an empty name returns the base inode, a leading
+`/` starts at the v3 root, a trailing slash requires a directory
+(`-ENOTDIR` for a file), `create` returns an existing inode, and POSIX
+mode bits are translated to the v2 type/permission layout.  Path buffers
+are heap-allocated because the kernel stack cannot hold a 4 KB path.
+
+`src/fs/jexfs.c` keeps its v2 implementation and adds a runtime dispatch:
+when the mounted root is v3, every public entry point forwards to the
+compatibility layer, `cwd_inode` starts at `JEXFS3_ROOT_INODE`, and the
+banner reports the real version and backing store.  The v3 probe runs
+first for both a disk image and a module, so a v3 root wins over a v2 one.
+`jexfs_init()` only discovers a v3 module; mounting happens after IRQs are
+enabled because journal replay can write.
+
+`make run-test-v3` builds the production v3 disk, boots the test kernel
+with it as the IDE disk, and runs the suite.  The v2 API tests then
+exercise the compatibility layer against the live v3 root; the v3 fixture
+tests report themselves skipped because the live root already owns the
+driver's single mount.  Keeping the test flavor on v2 is what gives those
+fixtures their own root in `make run-test`, so both paths stay covered.
 
 ## Phase status
 
@@ -574,18 +665,24 @@ transaction the kernel would reject.
 | 2f | Directory growth by appending one block | done |
 | 2g | Rename, cross-directory moves and directory reparenting | done |
 | 2h | Hard links: second dirent, counted unlink | done |
+| 2i | Symbolic links: target as inode data, resolution, `readlink` | done |
 | 3a | Depth-2 extent trees (root + leaves), reader/writer/fsck | done |
 | 3b | Delayed allocation (whole-file COW with contiguous commit) | done |
 | 3c | Optional on-disk directory hash indexes | done |
 | 4 | v2→v3 host converter + shared builder, docs | done |
 | 5 | Truncate to an exact size (replacement path) | done |
+| 6 | Live v3 root: module/IDE adapter, v2-shaped compat layer, boot dispatch | done |
+| 7 | Flip default build/delivery to v3; keep the test flavor on v2 for fixtures | done |
 
 Phase 2b replaces existing regular files, phase 2c creates and unlinks
 them, phase 2d writes ranges and appends, phase 2e creates and removes
 empty directories, phase 2f grows a full directory by one block, phase 2g
-renames and moves entries, and phase 2h adds hard links with a counted
-unlink.  Phase 4 adds a host v2→v3 converter
-whose output is verified byte-for-byte by `jexfsck3`; the live rootfs
-still boots v2.  Truncating to an exact size is in, with a crash scenario
-at every write boundary.  Symbolic links are still ahead; the shared
-writer is the place that operation will build on.
+renames and moves entries, phase 2h adds hard links with a counted
+unlink, and phase 2i adds symbolic links whose targets are inode data.
+Phase 4 adds a host v2→v3 converter whose output is verified byte-for-byte
+by `jexfsck3`.  Truncating to an exact size is in, with a crash scenario
+at every write boundary.  Phase 6 mounts v3 as the live root over a module
+or IDE disk and keeps the v2-shaped kernel API working through a
+compatibility layer; phase 7 makes that the default, so the normal build
+and delivery targets assemble v3 images.  The test flavor still builds v2
+on purpose: the v3 fixture tests need a live root they can mount beside.
