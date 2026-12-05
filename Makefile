@@ -114,6 +114,10 @@ IMG       = jexos-test.img
 ISO       = jexos-test.iso
 DELIVERY  = jexosg-test.img
 OBJ_DIR   = $(BUILD)/obj-test
+# The v3 driver has one global mount, so its fixture tests can only mount
+# their own images when the live root is v2.  Keep this flavor on v2 and let
+# `run-test-v3` exercise the production v3 image through the compat layer.
+ROOTFS_VERSION = 2
 endif
 ifeq ($(FLAVOR),boottime)
 # Measurement clone of the debug flavor: same kernel plus a boot timer.
@@ -243,8 +247,17 @@ ROOTFS_FILES = $(wildcard rootfs/*)
 ## Rootfs staging for the disk image
 # JexFS inodes store block numbers as u16 and the block bitmap is 8 blocks
 # (65536 bits), so 65536 blocks -- 64 MB at 1 KB per block -- is the largest
-# image the on-disk format can address.
+# v2 image the on-disk format can address.
 IMG_BLOCKS ?= 65536
+
+## Rootfs format
+# v3 is the production format; the v2 driver stays linked to mount old
+# images and to give the v3 fixture tests a root they can mount alongside.
+# v3 blocks are 4 KB, so 16384 of them keeps the default 64 MB image size,
+# and the journal is required for the writes the shell and apps perform.
+ROOTFS_VERSION ?= 3
+V3_IMG_BLOCKS  ?= 16384
+V3_IMG_JOURNAL ?= 64
 
 # MP3s in rootfs/ are re-encoded at image build time: the kernel decoder
 # only accepts 44.1 kHz, and the lower bitrate keeps the image compact.
@@ -370,7 +383,21 @@ $(KERNEL): $(OBJECTS) $(GEN_KS)
 	$(Q)rm -f $@.tmp
 	$(Q)printf "  KERNEL  $@ (`wc -c < $@` bytes)\n"
 
-$(IMG): $(MKJEXFS) $(ROOTFS_FILES) $(MP3_ASSET) $(MP3_MONO_ASSET) $(V3_PACK_DEP)
+# The v3 builder is the production path.  The v2 builder is kept for the
+# test flavor, whose live root has to stay v2 so the v3 fixture tests can
+# mount their own images.
+ifeq ($(ROOTFS_VERSION),3)
+IMG_BUILDER     = ./$(MKJEXFS3) $@ $(V3_IMG_BLOCKS) --journal=$(V3_IMG_JOURNAL)
+IMG_BUILDER_DEP = $(MKJEXFS3)
+else
+IMG_BUILDER     = ./$(MKJEXFS) $@ $(IMG_BLOCKS)
+IMG_BUILDER_DEP = $(MKJEXFS)
+endif
+
+# Makefile is a prerequisite because it holds the builder/format knobs: a
+# stale v2 image must not survive a flip to v3 just because its mtime is
+# newer than the builder binary.
+$(IMG): Makefile $(IMG_BUILDER_DEP) $(ROOTFS_FILES) $(MP3_ASSET) $(MP3_MONO_ASSET) $(V3_PACK_DEP)
 	$(Q)printf "  IMG     $@\n"
 	$(Q)rm -rf $(ROOTFS_STAGE) && mkdir -p $(ROOTFS_STAGE)
 	$(Q)if [ -d rootfs ]; then \
@@ -396,7 +423,7 @@ $(IMG): $(MKJEXFS) $(ROOTFS_FILES) $(MP3_ASSET) $(MP3_MONO_ASSET) $(V3_PACK_DEP)
 		done; \
 	fi
 	$(Q)$(V3_PACK_CMD)
-	$(Q)./$(MKJEXFS) $@ $(IMG_BLOCKS) $(if $(ROOTFS_FILES),$(ROOTFS_STAGE)) $(ASSETS_DIR)
+	$(Q)$(IMG_BUILDER) $(if $(ROOTFS_FILES),$(ROOTFS_STAGE)) $(ASSETS_DIR)
 
 $(FLAG_STAMP): FORCE
 	$(Q)mkdir -p $(@D)
@@ -548,15 +575,27 @@ crash-sim: $(J3CRASH) $(JEXFSCK3) $(V3_TEST_IMAGE) $(V3_DEEP_IMAGE) $(V3_HASH_IM
 	$(Q)printf "  CRASHSIM %s image(s) verified\n" \
 		"$$(ls $(V3_CRASH_DIR)/*.img $(V3_DEEP_CRASH_DIR)/*.img $(V3_HASH_CRASH_DIR)/*.img | wc -l)"
 
-## Phase 4: convert the built v2 rootfs to v3, then verify the image and
-## compare every file against the tree extracted from the v2 source.
+## Convert a v2 rootfs image to v3, then verify it and compare every file
+## against the tree extracted from the source.  The production $(IMG) is v3
+## now, so the converter needs a v2 source; the test flavor is the one build
+## that stays v2.  Use `make FLAVOR=test convert` (check-convert does).
+ifeq ($(ROOTFS_VERSION),2)
 convert: $(JEXFS2TO3) $(JEXFSCK3) $(IMG)
+else
+convert: $(JEXFS2TO3) $(JEXFSCK3)
+endif
+ifeq ($(ROOTFS_VERSION),3)
+	$(Q)printf "  CONVERT needs a v2 source image; run 'make FLAVOR=test convert'\n"; \
+	exit 1
+else
 	$(Q)printf "  CONVERT $(IMG) -> $(V3_CONVERT_IMG)\n"
 	$(Q)rm -rf $(V3_CONVERT_TREE)
 	$(Q)./$(JEXFS2TO3) $(IMG) $(V3_CONVERT_IMG) --tree $(V3_CONVERT_TREE) \
-		--journal=64
+		--journal=$(V3_IMG_JOURNAL)
+endif
 
-check-convert: convert
+check-convert:
+	$(Q)$(MAKE) FLAVOR=test convert
 	$(Q)./$(JEXFSCK3) $(V3_CONVERT_IMG) $(V3_CONVERT_TREE)
 
 
@@ -667,6 +706,27 @@ run-test:
 	if [ $$status -eq 33 ]; then echo "  SELFTEST PASS"; \
 	elif [ $$status -eq 7 ]; then echo "  SELFTEST FAIL (see log above)"; exit 1; \
 	else echo "  SELFTEST HANG/CRASH (exit $$status, see log above)"; exit 1; fi
+
+## Live v3 root: build the production v3 disk and boot the test kernel
+## against it.  The disk wins over the test ISO's v2 module, so the
+## v2-shaped API tests exercise the v3 compatibility layer on the exact
+## image `make all` produces; the v3 fixture tests skip themselves because
+## the live root already owns the driver's single mount.
+RUN_V3_DISK = $(BUILD)/run-jexos-v3.img
+
+run-test-v3:
+	$(Q)$(MAKE) $(IMG)
+	$(Q)$(MAKE) FLAVOR=test iso
+	$(Q)mkdir -p $(BUILD)
+	$(Q)cp $(IMG) $(RUN_V3_DISK)
+	$(Q)timeout $(SELFTEST_TIMEOUT) $(QEMU) -cdrom jexos-test.iso \
+		-drive file=$(RUN_V3_DISK),format=raw,if=ide \
+		-display none -serial stdio -no-reboot \
+		-device isa-debug-exit,iobase=0xf4 </dev/null ; \
+	status=$$?; \
+	if [ $$status -eq 33 ]; then echo "  V3 ROOT SELFTEST PASS"; \
+	elif [ $$status -eq 7 ]; then echo "  V3 ROOT SELFTEST FAIL (see log above)"; exit 1; \
+	else echo "  V3 ROOT SELFTEST HANG/CRASH (exit $$status, see log above)"; exit 1; fi
 
 # Minimal ISO for the graphics self-test: no rootfs module, because the
 # gfx-test flavor exits before the filesystem is mounted.
@@ -889,6 +949,8 @@ help:
 	@echo "  make iso          Build GRUB bootable ISO"
 	@echo "  make check-v3     Verify the host-built JexFS v3 test image"
 	@echo "  make check-convert Convert the v2 rootfs to v3 and verify it"
+	@echo "  make run-test     Headless self-test suite on a v2 root (exit 33 = pass)"
+	@echo "  make run-test-v3  Same suite against the production v3 disk root"
 	@echo "  make run-boottime Boot the timer build; powers off at shell ready"
 	@echo "  make measure-boot Time qemu launch -> shell ready -> poweroff"
 	@echo "  make deliver      Build delivery image (ISO + persistence mirror)"
@@ -902,6 +964,6 @@ help:
 
 -include $(DEPS)
 
-.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test test-gfx test-gfx-runtime test-gfx-runtime-smp test-gfx-input test-gfx-widgets test-gfx-apps test-gfx-apps-smp test-gfx-music test-gfx-music-smp test-libgfx run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
+.PHONY: all run run-native clean distclean iso deliver docs docs-run boot help debug run-debug test run-test run-test-v3 test-gfx test-gfx-runtime test-gfx-runtime-smp test-gfx-input test-gfx-widgets test-gfx-apps test-gfx-apps-smp test-gfx-music test-gfx-music-smp test-libgfx run-gfx gfx-shot test-gfx-console check-v3 check-convert convert crash-sim run-boottime measure-boot FORCE
 
 FORCE:
