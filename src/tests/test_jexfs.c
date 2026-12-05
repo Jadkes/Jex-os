@@ -12,6 +12,7 @@
 
 #include "test_suite.h"
 #include "jexfs.h"
+#include "jexfs3_fs.h"
 #include "kernel/printk.h"
 #include "kernel/completion.h"
 #include "kernel/vsnprintf.h"
@@ -219,6 +220,70 @@ static void test_jexfs_readdir(void)
     TEST_ASSERT(seen_inode == (uint32_t)file_a, "readdir inode wrong");
 }
 
+/*
+ * v2 create() reports an existing name by returning its inode, but a
+ * dangling symlink resolves to ENOENT while the dirent still exists.  The
+ * shim must keep reporting EEXIST instead of pretending the name is free.
+ */
+static void test_jexfs_create_dangling_link(void)
+{
+    if (jexfs_version() != 3) {
+        test_skip("v3 dangling-symlink create");
+        return;
+    }
+
+    (void)jexfs3_unlink_file("/selftest-dangling");
+    TEST_ASSERT(jexfs3_symlink("selftest-missing-target",
+                               "/selftest-dangling", NULL) == 0,
+                "creating the fixture symlink failed");
+
+    int rc = jexfs_create("selftest-dangling");
+    (void)jexfs3_unlink_file("/selftest-dangling");
+    TEST_ASSERT(rc == -EEXIST,
+                "create on a dangling symlink did not report EEXIST");
+}
+
+/*
+ * v2's rename replaced an existing destination; v3 refuses it.  The shim
+ * removes the destination first so mv keeps its old behaviour.
+ */
+static void test_jexfs_rename_over_file(void)
+{
+    if (jexfs_version() != 3) {
+        test_skip("v3 rename over existing file");
+        return;
+    }
+
+    static const char old_payload[] = "old";
+    static const char new_payload[] = "new";
+    char buf[sizeof(old_payload)] = {0};
+
+    (void)jexfs_remove("selftest-mv-old");
+    (void)jexfs_remove("selftest-mv-new");
+
+    int old_fd = jexfs_create("selftest-mv-old");
+    int new_fd = jexfs_create("selftest-mv-new");
+    TEST_ASSERT(old_fd >= 0 && new_fd >= 0, "creating rename files failed");
+    TEST_ASSERT(jexfs_write(old_fd, old_payload, sizeof(old_payload) - 1, 0)
+                == (int)sizeof(old_payload) - 1, "writing old file failed");
+    TEST_ASSERT(jexfs_write(new_fd, new_payload, sizeof(new_payload) - 1, 0)
+                == (int)sizeof(new_payload) - 1, "writing new file failed");
+
+    TEST_ASSERT(jexfs_rename("selftest-mv-old", "selftest-mv-new") == 0,
+                "rename over an existing file failed");
+    TEST_ASSERT(jexfs_open("selftest-mv-old") == -ENOENT,
+                "source name survived the rename");
+
+    int fd = jexfs_open("selftest-mv-new");
+    TEST_ASSERT(fd >= 0, "renamed file does not open");
+    TEST_ASSERT(jexfs_read(fd, buf, sizeof(old_payload) - 1, 0)
+                == (int)sizeof(old_payload) - 1, "reading renamed file failed");
+    TEST_ASSERT(memcmp(buf, old_payload, sizeof(old_payload) - 1) == 0,
+                "renamed file kept the destination's contents");
+
+    (void)jexfs_remove("selftest-mv-new");
+}
+
 void register_jexfs_tests(void)
 {
     test_register("jexfs_roundtrip", "9KB create/write/read/remove", test_jexfs_roundtrip);
@@ -226,4 +291,10 @@ void register_jexfs_tests(void)
     test_register("jexfs_path_semantics", "trailing slash and dir type checks", test_jexfs_path_semantics);
     test_register("jexfs_writers", "2 cpus write separate files", test_jexfs_concurrent_writers);
     test_register("jexfs_readdir", "enumerate entries, skip dots, report size", test_jexfs_readdir);
+    test_register("jexfs_create_dangling_link",
+                  "create on a dangling symlink reports EEXIST",
+                  test_jexfs_create_dangling_link);
+    test_register("jexfs_rename_over_file",
+                  "rename replaces an existing file",
+                  test_jexfs_rename_over_file);
 }
