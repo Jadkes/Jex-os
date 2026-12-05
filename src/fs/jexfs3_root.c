@@ -392,6 +392,15 @@ int jexfs3root_rename(uint32_t base, const char *old_name,
         return rc;
     }
     rc = jexfs3_rename(old_path, new_path);
+    if (rc == -EEXIST) {
+        /* v2's rename rewrote the source entry in place and left any
+         * existing destination alone; v3 refuses to replace instead.
+         * Remove the destination and retry so mv keeps working.  This is
+         * not atomic: a crash between the two steps leaves the target
+         * gone, and two names for one inode collapse to one. */
+        if (jexfs3root_remove(base, new_name) == 0)
+            rc = jexfs3_rename(old_path, new_path);
+    }
     kfree(old_path);
     kfree(new_path);
     return rc;

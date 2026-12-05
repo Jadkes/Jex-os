@@ -40,7 +40,8 @@ int jexfs3root_mkdir(uint32_t base, const char *name);
 /** Remove a file or empty directory under @base. */
 int jexfs3root_remove(uint32_t base, const char *name);
 
-/** Rename an entry, resolving both names against @base. */
+/** Rename an entry, resolving both names against @base.  An existing
+ *  destination is removed first, matching v2's replace-in-place. */
 int jexfs3root_rename(uint32_t base, const char *old_name,
                       const char *new_name);
 
