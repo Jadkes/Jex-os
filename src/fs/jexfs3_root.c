@@ -322,9 +322,12 @@ int jexfs3root_create(uint32_t base, const char *name)
     rc = jexfs3_create_file(path, &inode);
     kfree(path);
     if (rc == -EEXIST) {
-        /* Lost a create race between the lookup and the commit; v2's
-         * lock made that atomic, so return the winner instead of failing. */
-        return jexfs3root_open(base, name);
+        /* Either a create race between the lookup and the commit, or a
+         * name that exists but does not resolve (a dangling symlink).
+         * Return the winner when it resolves; a dangling link must keep
+         * reporting EEXIST rather than pretending the name is free. */
+        existing = jexfs3root_open(base, name);
+        return existing >= 0 ? existing : -EEXIST;
     }
     if (rc != 0)
         return rc;
