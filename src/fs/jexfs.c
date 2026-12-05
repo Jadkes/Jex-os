@@ -967,6 +967,25 @@ static int jexfs_readdir_nolock(uint32_t dir_inode, uint32_t *offset,
     return 0;
 }
 
+/*
+ * jexfs_remember_module_frames - record the freeable interior of a module.
+ *
+ * pmm_init() pins every boot module.  Once a disk image is authoritative
+ * the module is dead weight, so remember the whole pages between its first
+ * and last partial page; those are the frames that are safe to return.
+ */
+static void jexfs_remember_module_frames(uint32_t start, uint32_t end)
+{
+    uint32_t first = (start + PMM_BLOCK_SIZE - 1)
+                     & ~(uint32_t)(PMM_BLOCK_SIZE - 1);
+    uint32_t last  = end & ~(uint32_t)(PMM_BLOCK_SIZE - 1);
+
+    if (last > first) {
+        module_first_frame = first;
+        module_frame_count = (last - first) / PMM_BLOCK_SIZE;
+    }
+}
+
 /**
  * jexfs_release_module -- Return the module root image to the PMM.
  *
@@ -977,14 +996,21 @@ static int jexfs_readdir_nolock(uint32_t dir_inode, uint32_t *offset,
  */
 static void jexfs_release_module(void)
 {
-    if (!module_frame_count)
+    uint32_t first_frame = module_first_frame;
+    uint32_t frame_count = module_frame_count;
+
+    if (!frame_count)
         return;
-    pmm_free_blocks((void *)module_first_frame, module_frame_count);
-    pr_info("Freed %u KB of module root image, %u KB now free\n",
-            module_frame_count * (PMM_BLOCK_SIZE / 1024),
-            pmm_get_free_memory() / 1024);
     module_first_frame = 0;
     module_frame_count = 0;
+    /* A v3 module is recorded here too, so drop its pointer before the
+     * freed frames can be handed out again. */
+    v3_module_base = NULL;
+    v3_module_bytes = 0;
+    pmm_free_blocks((void *)first_frame, frame_count);
+    pr_info("Freed %u KB of module root image, %u KB now free\n",
+            frame_count * (PMM_BLOCK_SIZE / 1024),
+            pmm_get_free_memory() / 1024);
 }
 
 /**
@@ -1074,6 +1100,10 @@ void jexfs_mount_persistence(void)
         if (jexfs3_dev_mount_probe(v3_module_bytes, total_sectors) == 0) {
             root_is_v3 = 1;
             jexfs_mounted = 0;
+            /* The disk is authoritative now, so the RAM copy is dead
+             * weight -- including a v3 module, which this boot may have
+             * loaded.  jexfs_release_module() drops the v3 pointer
+             * before returning the frames to the PMM. */
             jexfs_release_module();
             ramdisk_base = NULL;
             cwd_inode = JEXFS3_ROOT_INODE;
@@ -1131,6 +1161,7 @@ void jexfs_init(void)
                 if (!v3_module_base) {
                     v3_module_base = (uint8_t *)mod->start;
                     v3_module_bytes = size;
+                    jexfs_remember_module_frames(mod->start, mod->end);
                     pr_info("v3 root image from module @ 0x%08x, %u bytes\n",
                             mod->start, size);
                 }
@@ -1145,13 +1176,7 @@ void jexfs_init(void)
                 probe->inode_size == JEXFS_INODE_SIZE) {
                 jexfs_set_ramdisk((void *)mod->start, size);
                 /* Remember the page-aligned interior for a later free. */
-                uint32_t first = (mod->start + PMM_BLOCK_SIZE - 1)
-                                 & ~(uint32_t)(PMM_BLOCK_SIZE - 1);
-                uint32_t last  = mod->end & ~(uint32_t)(PMM_BLOCK_SIZE - 1);
-                if (last > first) {
-                    module_first_frame = first;
-                    module_frame_count = (last - first) / PMM_BLOCK_SIZE;
-                }
+                jexfs_remember_module_frames(mod->start, mod->end);
                 pr_info("Root image from module @ 0x%08x, %u bytes\n",
                         mod->start, size);
                 break;
