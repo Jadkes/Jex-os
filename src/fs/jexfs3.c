@@ -794,19 +794,22 @@ static int dirhash_lookup_nolock(const struct jexfs3_inode *dir,
 }
 
 /*
- * resolve_nolock - resolve an absolute path, following symlinks.
+ * resolve_nolock - resolve a path, following symlinks.
  *
- * The caller holds fs3_lock.  Components are resolved one at a time; a
- * symlink replaces the pending path with its target, relative targets
- * resolving against the directory that holds the link.  follow_final
- * selects between stat() and lstat() behaviour for the last component.
+ * The caller holds fs3_lock.  A path that starts with '/' is resolved from
+ * the root; anything else starts at base, which lets the compatibility
+ * layer resolve a bare name against the current directory.  Components are
+ * resolved one at a time; a symlink replaces the pending path with its
+ * target, relative targets resolving against the directory that holds the
+ * link.  follow_final selects between stat() and lstat() behaviour for the
+ * last component.
  *
  * Two path buffers are swapped on expansion: the kernel stack cannot hold
  * a 4 KB path, and building the new path in place would overwrite the
  * remainder still to be consumed.  A combined path above JEXFS3_PATH_MAX
  * is an error, and a chain deeper than JEXFS3_SYMLINK_MAX is a loop.
  */
-static int resolve_nolock(const char *path, int follow_final,
+static int resolve_nolock(uint32_t base, const char *path, int follow_final,
                           uint32_t *inode_out)
 {
     char *work;
@@ -834,7 +837,7 @@ static int resolve_nolock(const char *path, int follow_final,
     }
     memcpy(work, path, path_len + 1);
     current_path = work;
-    current = fs3_sb.root_inode;
+    current = path[0] == '/' ? fs3_sb.root_inode : base;
 
     while (current_path[pos] == '/')
         pos++;
@@ -989,7 +992,7 @@ out:
 
 static int lookup_nolock(const char *path, uint32_t *inode_out)
 {
-    return resolve_nolock(path, 1, inode_out);
+    return resolve_nolock(fs3_sb.root_inode, path, 1, inode_out);
 }
 
 int jexfs3_lookup(const char *path, uint32_t *inode_out)
@@ -1005,6 +1008,38 @@ int jexfs3_lookup(const char *path, uint32_t *inode_out)
 
     mutex_lock(&fs3_lock);
     rc = lookup_nolock(path, inode_out);
+    mutex_unlock(&fs3_lock);
+    return rc;
+}
+
+int jexfs3_lookup_at(uint32_t base, const char *path, uint32_t *inode_out)
+{
+    int rc;
+
+    if (!path || !inode_out)
+        return -EINVAL;
+    if (!fs3_mounted)
+        return -ENODEV;
+    if (strlen(path) > JEXFS3_PATH_MAX)
+        return -ENAMETOOLONG;
+
+    mutex_lock(&fs3_lock);
+    rc = resolve_nolock(base, path, 1, inode_out);
+    mutex_unlock(&fs3_lock);
+    return rc;
+}
+
+int jexfs3_get_inode(uint32_t index, struct jexfs3_inode *out)
+{
+    int rc;
+
+    if (!out)
+        return -EINVAL;
+    if (!fs3_mounted)
+        return -ENODEV;
+
+    mutex_lock(&fs3_lock);
+    rc = inode_read_nolock(index, out);
     mutex_unlock(&fs3_lock);
     return rc;
 }
@@ -1260,7 +1295,7 @@ int jexfs3_link(const char *target_path, const char *new_path)
 
     mutex_lock(&fs3_lock);
     /* link() names the target itself, so a final symlink is not followed. */
-    rc = resolve_nolock(target_path, 0, &target);
+    rc = resolve_nolock(fs3_sb.root_inode, target_path, 0, &target);
     if (rc == 0)
         rc = lookup_parent_nolock(new_path, &parent, name);
     if (rc == 0) {
@@ -1337,7 +1372,7 @@ int jexfs3_readlink(const char *path, char *buf, uint32_t size)
         return -ENODEV;
 
     mutex_lock(&fs3_lock);
-    rc = resolve_nolock(path, 0, &inode_index);
+    rc = resolve_nolock(fs3_sb.root_inode, path, 0, &inode_index);
     if (rc == 0)
         rc = inode_read_nolock(inode_index, &inode);
     if (rc == 0 && (inode.mode & JEXFS3_TYPE_MASK) != JEXFS3_TYPE_LINK)

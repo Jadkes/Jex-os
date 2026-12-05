@@ -83,6 +83,30 @@ int jexfs3_superblock(struct jexfs3_superblock *out);
 int jexfs3_lookup(const char *path, uint32_t *inode_out);
 
 /**
+ * jexfs3_lookup_at - resolve a path relative to a directory inode.
+ *
+ * A path that starts with '/' still starts at the root; anything else is
+ * resolved from @base, which is how the compatibility layer resolves a
+ * bare name against the current directory.  Symlinks in every position,
+ * including the last, are followed.
+ *
+ * @param base Directory inode the relative path starts from
+ * @param path Absolute or base-relative path
+ * @param inode_out Receives the inode number
+ * @return 0 on success, -ENOENT, -ENOTDIR, -ENAMETOOLONG, -ENODEV
+ */
+int jexfs3_lookup_at(uint32_t base, const char *path, uint32_t *inode_out);
+
+/**
+ * jexfs3_get_inode - copy one inode record out of the mounted image.
+ *
+ * @param index Inode number
+ * @param out Receives the on-disk inode (mode, size, links, extents)
+ * @return 0 on success, negative errno on failure
+ */
+int jexfs3_get_inode(uint32_t index, struct jexfs3_inode *out);
+
+/**
  * jexfs3_read_file - read bytes from a regular file.
  *
  * @param inode Inode returned by jexfs3_lookup()
