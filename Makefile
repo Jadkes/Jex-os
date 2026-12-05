@@ -681,7 +681,8 @@ $(RUN_DISK): $(IMG)
 
 run: $(RUN_ISO) $(RUN_DISK)
 	$(Q)printf "  QEMU    %s (disk rootfs, no module)\n" "$(QEMU)"
-	$(Q)$(QEMU) -cdrom $(RUN_ISO) -hda $(RUN_DISK) $(QEMU_OPTS)
+	$(Q)$(QEMU) -cdrom $(RUN_ISO) \
+		-drive file=$(RUN_DISK),format=raw,if=ide,index=0 $(QEMU_OPTS)
 
 # Headless self-test run: boots the test flavor, QEMU exits itself via
 # the isa-debug-exit port when the suite finishes.  timeout catches a
@@ -760,14 +761,15 @@ test-libgfx:
 # Visual graphics boot: this one does open a QEMU window on purpose.
 # Use the module-free ISO plus a rootfs disk like the normal run target.
 # Embedding the 64 MB rootfs module in the CD image makes GRUB spend
-# several seconds reading it; keeping it on -hda avoids that.  The menu
-# has a single entry, so there is no reason to wait for it here.
+# several seconds reading it; keeping it on the primary master avoids that.
+# The menu has a single entry, so there is no reason to wait for it here.
 run-gfx:
 	$(Q)rm -f $(BUILD)/run-jexos-gfx.iso
 	$(Q)$(MAKE) FLAVOR=gfx GRUB_TIMEOUT=0 \
 		$(BUILD)/run-jexos-gfx.iso $(BUILD)/run-jexos-gfx.img
 	$(Q)$(QEMU) -cdrom $(BUILD)/run-jexos-gfx.iso \
-		-hda $(BUILD)/run-jexos-gfx.img -display gtk $(QEMU_OPTS)
+		-drive file=$(BUILD)/run-jexos-gfx.img,format=raw,if=ide,index=0 \
+		-display gtk $(QEMU_OPTS)
 
 # Headless framebuffer capture.  Boots the gfx kernel, waits for the
 # self-test marker, asks the QEMU monitor for a PPM, then verifies the
@@ -898,7 +900,7 @@ measure-boot:
 	$(Q)$(MAKE) FLAVOR=boottime GRUB_TIMEOUT=0 $(BUILD)/run-jexos-boottime.iso
 	$(Q)start=$$(date +%s%N); \
 	timeout $(BOOTTIME_TIMEOUT) $(QEMU) -cdrom $(BUILD)/run-jexos-boottime.iso \
-		-hda $(BUILD)/run-jexos-boottime.img \
+		-drive file=$(BUILD)/run-jexos-boottime.img,format=raw,if=ide,index=0 \
 		-display none -serial stdio -no-reboot -smp 2 \
 		-netdev user,id=net0,hostfwd=tcp::8080-:80 \
 		-device rtl8139,netdev=net0 \
@@ -912,7 +914,8 @@ measure-boot:
 # Fallback: boot through the custom stage-1/stage-2 bootloader.
 run-native: $(BOOT_IMG) $(IMG)
 	$(Q)printf "  QEMU    %s (native bootloader)\n" "$(QEMU)"
-	$(Q)$(QEMU) -hda $(BOOT_IMG) -hdb $(IMG) $(QEMU_OPTS)
+	$(Q)$(QEMU) -drive file=$(BOOT_IMG),format=raw,if=ide,index=0 \
+		-drive file=$(IMG),format=raw,if=ide,index=1 $(QEMU_OPTS)
 
 # Backwards-compatible alias
 boot: run-native
