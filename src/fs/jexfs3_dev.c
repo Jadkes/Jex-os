@@ -181,6 +181,7 @@ int jexfs3_dev_mount_disk(uint32_t lba, uint32_t total_sectors)
     struct jexfs3_device dev;
     struct jexfs3_superblock sb;
     uint64_t needed;
+    int rc;
 
     if (total_sectors == 0)
         return -ENODEV;
@@ -196,9 +197,10 @@ int jexfs3_dev_mount_disk(uint32_t lba, uint32_t total_sectors)
     dev.ctx = NULL;
     dev.media_bytes = 0;      /* filled in after the probe */
 
-    if (read_superblock(&dev, &sb) != 0) {
+    rc = read_superblock(&dev, &sb);
+    if (rc != 0) {
         jexfs3_dev_unmount();
-        return -EINVAL;
+        return rc;
     }
     needed = (uint64_t)lba + (uint64_t)sb.total_blocks * SECTORS_PER_BLOCK;
     if (needed > total_sectors) {
@@ -210,9 +212,10 @@ int jexfs3_dev_mount_disk(uint32_t lba, uint32_t total_sectors)
      * media_bytes exactly, so report the image rather than the drive. */
     backing.bytes = (uint64_t)sb.total_blocks * JEXFS3_BLOCK_SIZE;
     dev.media_bytes = backing.bytes;
-    if (jexfs3_mount(&dev) != 0) {
+    rc = jexfs3_mount(&dev);
+    if (rc != 0) {
         jexfs3_dev_unmount();
-        return -EINVAL;
+        return rc;
     }
 
     pr_info("Mounted from disk @ LBA %u: %u blocks\n", lba, sb.total_blocks);
