@@ -3,91 +3,147 @@
  * @brief System Break (heap extension) implementation.
  *
  * Implements the sbrk syscall used by user-mode allocators (like malloc)
- * to increase their memory space.
+ * to increase their memory space.  Growth maps fresh frames; shrink unmaps
+ * whole pages that fall entirely above the new break and returns them to
+ * the PMM.
+ *
+ * Thread-safety: the break and the mapped high-water mark are a single
+ * invariant, so every entry point takes sbrk_lock.
  */
 
 #include "pmm.h"
 #include "paging.h"
+#include "spinlock.h"
 #include <stdint.h>
 #include <stddef.h>
 
+#define SBRK_BASE        0x1000000u   /* Heap starts at 16MB. */
+#define SBRK_PAGE_SIZE   4096u
+#define SBRK_MAX_PAGES   128          /* Per-call growth cap (512 KiB). */
+#define SBRK_GROW_LIMIT  0x1F000000u  /* Reject wraps near the 4GB top. */
+
 /**
- * @brief Global pointers to track the current heap boundary.
+ * @brief Current heap boundary (program break) and mapped high-water mark.
+ *
+ * program_break == 0 is the "not initialised" sentinel; a live break is
+ * always >= SBRK_BASE, so 0 is never a valid value.
  */
-static void* program_break = NULL;
-static void* heap_end = NULL;
+static uint32_t program_break = 0;
+static uint32_t heap_end = 0;
+
+static spinlock_t sbrk_lock = SPINLOCK_INIT;
+
+/**
+ * @brief Unmap pages in [from, to) and return their frames to the PMM.
+ *
+ * @param from First page address (inclusive, page-aligned).
+ * @param to   End address (exclusive, page-aligned).
+ */
+static void release_pages(uint32_t from, uint32_t to) {
+    while (to > from) {
+        to -= SBRK_PAGE_SIZE;
+        void* frame = paging_unmap_page_phys((void*)to);
+        if (frame)
+            pmm_free_block(frame);
+    }
+}
 
 /**
  * @brief Change the data segment size (extend/shrink the heap).
  *
- * If increment is positive, this function allocates new physical pages
- * and maps them into the virtual address space.  On allocation failure,
- * already-mapped pages are freed before returning.
+ * On allocation failure during growth, pages mapped by this call are
+ * unmapped and freed before returning, so the heap stays consistent.
  *
  * @param increment Number of bytes to add/remove from the heap.
  * @return The old program break address on success, or (void*)-1 on failure.
  */
 void* sbrk(intptr_t increment) {
-    if (program_break == NULL) {
-        /* Initialize program break to start at 16MB */
-        program_break = (void*)0x1000000;
-        heap_end = program_break;
+    uint32_t flags;
+    spin_lock_irqsave(&sbrk_lock, &flags);
+
+    if (program_break == 0) {
+        program_break = SBRK_BASE;
+        heap_end = SBRK_BASE;
     }
 
     if (increment == 0) {
-        return program_break;
+        uint32_t brk = program_break;
+        spin_unlock_irqrestore(&sbrk_lock, flags);
+        return (void*)brk;
     }
 
-    /* Reject extreme increments that would cause wrapping */
-    if (increment > 0 && ((uint32_t)increment > 0x1F000000 ||
-        (uint32_t)program_break + (uint32_t)increment < (uint32_t)program_break)) {
-        return (void*)-1;
-    }
-    if (increment < 0 && (uint32_t)(-increment) > (uint32_t)program_break - 0x1000000) {
-        return (void*)-1;
+    /* Reject increments that wrap or escape the user heap window. */
+    if (increment > 0) {
+        uint32_t increase = (uint32_t)increment;
+        if (increase > SBRK_GROW_LIMIT ||
+            program_break + increase < program_break) {
+            spin_unlock_irqrestore(&sbrk_lock, flags);
+            return (void*)-1;
+        }
+    } else {
+        /* Two's-complement magnitude, avoids -INT_MIN signed overflow. */
+        uint32_t decrease = (uint32_t)0 - (uint32_t)increment;
+        if (decrease > program_break - SBRK_BASE) {
+            spin_unlock_irqrestore(&sbrk_lock, flags);
+            return (void*)-1;
+        }
     }
 
-    void* old_break = program_break;
+    uint32_t old_break = program_break;
 
     if (increment > 0) {
-        /* Move the break up */
-        void* new_break = (void*)((uint32_t)program_break + (uint32_t)increment);
+        uint32_t new_break = program_break + (uint32_t)increment;
+        uint32_t start_heap_end = heap_end;
+        uint32_t mapped = 0;
+        int ok = 1;
 
-        /* Check if the new break exceeds currently mapped pages */
-        int pages_allocated = 0;
-#define SBRK_MAX_PAGES 128
-        void* alloc_frames[SBRK_MAX_PAGES];
+        while (new_break > heap_end) {
+            if (mapped >= SBRK_MAX_PAGES) {
+                ok = 0;
+                break;
+            }
 
-        while ((uint32_t)new_break > (uint32_t)heap_end) {
-            void* new_frame = pmm_alloc_block();
-            if (!new_frame || pages_allocated >= SBRK_MAX_PAGES) {
-                /* OOM — free pages allocated so far */
-                for (int i = 0; i < pages_allocated; i++)
-                    pmm_free_block(alloc_frames[i]);
-                heap_end = (void*)((uint32_t)heap_end - (uint32_t)(pages_allocated * 4096));
-                return (void*)-1;
+            void* frame = pmm_alloc_block();
+            if (!frame) {
+                ok = 0;
+                break;
             }
-            alloc_frames[pages_allocated++] = new_frame;
-            if (map_page(new_frame, heap_end, 7) < 0) {
-                /* OOM during page table allocation — free pages so far */
-                for (int i = 0; i < pages_allocated; i++)
-                    pmm_free_block(alloc_frames[i]);
-                heap_end = (void*)((uint32_t)heap_end - (uint32_t)(pages_allocated * 4096));
-                return (void*)-1;
+
+            if (map_page(frame, (void*)heap_end, 7) < 0) {
+                pmm_free_block(frame);
+                ok = 0;
+                break;
             }
-            heap_end = (void*)((uint32_t)heap_end + 4096);
+
+            heap_end += SBRK_PAGE_SIZE;
+            mapped++;
+        }
+
+        if (!ok) {
+            /* Tear down only the pages this call mapped. */
+            release_pages(start_heap_end, heap_end);
+            heap_end = start_heap_end;
+            spin_unlock_irqrestore(&sbrk_lock, flags);
+            return (void*)-1;
         }
 
         program_break = new_break;
-    } else {
-        /* Shrink heap - move break down (simplification: don't free pages yet) */
-        uint32_t new_val = (uint32_t)program_break + (uint32_t)increment;
-        /* Prevent shrinking below the start of the heap */
-        if (new_val < 0x1000000) {
-            new_val = 0x1000000;
-        }
-        program_break = (void*)new_val;
+        spin_unlock_irqrestore(&sbrk_lock, flags);
+        return (void*)old_break;
     }
 
-    return old_break;
+    /* Shrink: drop whole pages that now sit entirely above the break.
+     * The partial page containing the new break stays mapped. */
+    uint32_t new_break = program_break - ((uint32_t)0 - (uint32_t)increment);
+    uint32_t free_from = (new_break + SBRK_PAGE_SIZE - 1) & ~(SBRK_PAGE_SIZE - 1);
+    if (free_from < SBRK_BASE)
+        free_from = SBRK_BASE;
+    if (free_from < heap_end) {
+        release_pages(free_from, heap_end);
+        heap_end = free_from;
+    }
+    program_break = new_break;
+
+    spin_unlock_irqrestore(&sbrk_lock, flags);
+    return (void*)old_break;
 }
