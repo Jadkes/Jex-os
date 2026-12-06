@@ -1,11 +1,10 @@
 # JexOS Roadmap
 
 The OS has evolved beyond the original v0.5 goals. Here's what's next.
-Current development focus has moved off JexFS v3 (paused below) to other
-parts of the OS; the deferred v3 items are recorded so they can be picked
-back up later.
+JexFS v3 is complete and ships as the default rootfs; current work is on the
+memory manager and the remaining platform items.
 
-## ⏸ Paused — JexFS v3 (target: v0.8)
+## ✅ JexFS v3 — default rootfs (v0.9.0)
 
 JexFS v3 is a format break, not a tuning pass. It changes the four things
 that separate a major filesystem version from a point release: address
@@ -173,6 +172,16 @@ The CD-only host total (~8.2 s) is still GRUB reading the 64 MB module;
 that path cannot get faster without a smaller or compressed module, or a
 disk. Verified: `make all`, `make check-v3` (0 failures), `make run-test`
 (`SELFTEST PASS`, exit 0), and both measurement scenarios above.
+
+### v0.9.0 — JexFS v3 Rootfs and MM Overhaul
+
+- [x] **JexFS v3 Is the Default Rootfs**: the production build and delivery targets assemble v3 images, and the kernel mounts v3 through a live-root device adapter plus a v2-shaped compatibility layer, so the shell, VFS and apps run unchanged. Hard links and symbolic links landed after phase 5. The `test` flavor stays v2 so the v3 fixture tests keep a root they can mount: `make run-test` runs those fixtures, `make run-test-v3` boots the production v3 image and exercises it through the compatibility layer.
+- [x] **PMM Next-Fit + `ctz`**: single-frame allocation resumes at a next-fit cursor instead of rescanning the reserved low range, frees move the cursor back so the frame is reused next, and the bitmap word scan uses `ctz` on the inverted word to return the first free frame in one instruction. Contiguous allocation remains a linear scan on purpose: a cursor-offset scan can miss runs that straddle the cursor.
+- [x] **Slab Allocator Is O(1)**: each cache keeps a partial-slab list. Allocation pops a slab with free objects (never walking past full slabs), a slab that fills is unlinked, and a full slab that regains an object returns to the partial head. Free maps the object size back through the fixed eight-entry class table.
+- [x] **O(1) Heap Stats + Alignment**: free object bytes and slab count are maintained incrementally, so `kheap_get_free()`/`kheap_get_stats()` no longer walk every slab. The packed slab header is padded to 64 bytes so objects are 16-byte aligned. `kheap_reclaim()` returns the number of slabs freed and keeps the counters consistent; `heaptrim` exposes it, and `heapcheck` prints free bytes.
+- [x] **Heap API and Locking**: `kzalloc`/`krealloc`, a `kheap_stats_t` snapshot (alloc/free calls, live/peak bytes, committed, large count/bytes, slab count), and locked stat readers. `krealloc` reuses the block when it stays in the same slab class or large-block page budget.
+- [x] **`sbrk` Serialization and Shrink**: the global break is spinlock-guarded, shrink unmaps whole pages and returns their frames to the PMM, and a failed grow tears down only the pages that call mapped. `paging_unmap_page_phys()` keeps the PTE walk out of `sbrk`.
+- [x] **MM Regression Tests**: `heap_kzalloc`, `heap_realloc`, `heap_stats`, `heap_fragmentation`, `heap_reclaim`, `pmm_next_fit` and `pmm_contiguous`, plus the `heapcheck`/`heaptrim` shell hooks. The louder free diagnostics caught and fixed a pre-existing symlink-path double free in `resolve_nolock()`.
 
 ### v0.8.0 — 64 MB Disk, Build-Time MP3 Transcode, AC'97 Underrun Fix
 
