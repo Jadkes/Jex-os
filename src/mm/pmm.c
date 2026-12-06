@@ -120,11 +120,12 @@ static int bitmap_first_free_from(uint32_t start) {
             i++;
         }
         for (; i + 32 <= hi; i += 32) {
-            uint32_t* chunk = (uint32_t*)&pmm_bitmap[i / 8];
-            if (*chunk != 0xFFFFFFFF) {
-                for (int j = 0; j < 32; j++) {
-                    if (!bitmap_test(i + j)) return (int)(i + j);
-                }
+            uint32_t chunk = *(uint32_t*)&pmm_bitmap[i / 8];
+            if (chunk != 0xFFFFFFFF) {
+                /* ctz of the inverted word is the first zero bit, so a
+                 * mostly-full word costs one instruction instead of 32
+                 * bitmap_test calls. */
+                return (int)(i + __builtin_ctz(~chunk));
             }
         }
         for (; i < hi; i++) {
