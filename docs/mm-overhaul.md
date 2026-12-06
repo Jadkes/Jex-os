@@ -96,6 +96,13 @@ Files: `src/bin/shell.c`.
   snapshot (alloc/free calls, live/peak bytes, committed, large count/bytes,
   slab count). `krealloc` reuses the block when it stays in the same slab class
   or large-block page budget, otherwise copies `min(old, new)`.
+- Slab caches keep a partial-slab list. Allocation always pops a slab that has
+  free objects, so it never walks past full slabs; freeing the last object in a
+  full slab re-inserts it at the partial head. Object alloc and free are both
+  O(1) (free still does a constant 8-entry size-to-cache lookup).
+- Contiguous PMM allocation (`count > 1`) remains a linear bitmap scan. A
+  cursor-offset scan can miss runs that straddle the cursor, so correctness was
+  preferred over a marginal gain there; single-frame allocation is next-fit.
 - sbrk is serialized and now unmaps/frees pages on shrink; a failed grow tears
   down only the pages that call mapped (the old rollback leaked the mappings).
 - Paging exposes `paging_unmap_page_phys()` so sbrk shrink does not duplicate
@@ -139,5 +146,7 @@ Split dependency-first, one concern each:
 4. `shell/mm: report heap and PMM stats`
 5. `jexfs3: stop double-freeing the symlink path buffer`
 6. `tests: cover the new MM APIs and next-fit reuse`
+7. `mm/kheap: keep a partial-slab list for O(1) allocation`
+8. `tests: stress partial-slab reuse under fragmentation`
 
 Do not include unrelated files (e.g. `src/apps/music.c`).
