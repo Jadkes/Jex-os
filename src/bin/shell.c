@@ -133,7 +133,7 @@ static char tab_name_buf[32][256];
  */
 static const char* shell_commands[] = {
     "help", "ls", "cd", "pwd", "touch", "mkdir", "vix", "cat", "cp", "mv", "rm",
-    "mkcode", "tcc", "cc", "free", "netlog", "net", "ping", "loopback", "dns", "arp", "route", "tcpdump", "nicregs", "fetch", "serve", "dhcp",     "history", "top", "cpuinfo", "sleep", "spin", "reboot","shutdown", "clear", "tune", "dump", "bt", "backtrace", "runtests", "heapcheck", "stackcheck", "ftrace", "sym", "lockdep", NULL
+    "mkcode", "tcc", "cc", "free", "netlog", "net", "ping", "loopback", "dns", "arp", "route", "tcpdump", "nicregs", "fetch", "serve", "dhcp",     "history", "top", "cpuinfo", "sleep", "spin", "reboot","shutdown", "clear", "tune", "dump", "bt", "backtrace", "runtests", "heapcheck", "heaptrim", "stackcheck", "ftrace", "sym", "lockdep", NULL
 };
 
 /**
@@ -1072,6 +1072,8 @@ void help_command() {
     more_prompt(&hlp_line);
     terminal_writestring("  heapcheck  - Show kernel heap statistics\n");
     more_prompt(&hlp_line);
+    terminal_writestring("  heaptrim   - Return empty slabs to the PMM\n");
+    more_prompt(&hlp_line);
     terminal_writestring("  stackcheck - Show current stack pointer\n");
     more_prompt(&hlp_line);
     terminal_writestring("  ftrace <action> - Function tracer (start|stop|add <f>|clear|dump)\n");
@@ -1951,6 +1953,9 @@ void execute_command() {
         terminal_writestring(" KB\n  Live:      ");
         int_to_string((int)(st.live_bytes / 1024), buf);
         terminal_writestring(buf);
+        terminal_writestring(" KB\n  Free:      ");
+        int_to_string((int)(kheap_get_free() / 1024), buf);
+        terminal_writestring(buf);
         terminal_writestring(" KB\n  Peak:      ");
         int_to_string((int)(st.peak_bytes / 1024), buf);
         terminal_writestring(buf);
@@ -1980,6 +1985,14 @@ void execute_command() {
         int_to_string((int)(pmm_get_free_memory() / 1024), buf);
         terminal_writestring(buf);
         terminal_writestring(" KB\n");
+    }
+    else if (strcmp(shell_buffer, "heaptrim") == 0) {
+        char buf[16];
+        uint32_t freed = kheap_reclaim();
+        terminal_writestring("Heap trim: returned ");
+        int_to_string((int)freed, buf);
+        terminal_writestring(buf);
+        terminal_writestring(" empty slab(s) to PMM\n");
     }
     else if (strcmp(shell_buffer, "stackcheck") == 0) {
         uint32_t esp;
