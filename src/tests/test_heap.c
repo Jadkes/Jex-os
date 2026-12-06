@@ -54,10 +54,83 @@ static void test_heap_oom_null(void)
     TEST_ASSERT(p == NULL, "huge kmalloc did not return NULL");
 }
 
+static void test_heap_kzalloc(void)
+{
+    uint8_t* p = kzalloc(200);
+    TEST_ASSERT(p != NULL, "kzalloc(200) returned NULL");
+
+    int zeroed = 1;
+    for (int i = 0; i < 200; i++) {
+        if (p[i] != 0) { zeroed = 0; break; }
+    }
+    TEST_ASSERT(zeroed, "kzalloc memory was not zeroed");
+    kfree(p);
+}
+
+static void test_heap_realloc(void)
+{
+    uint8_t* p = kmalloc(32);
+    TEST_ASSERT(p != NULL, "realloc seed alloc failed");
+    for (int i = 0; i < 32; i++)
+        p[i] = (uint8_t)i;
+
+    /* Grow across a slab class: data must survive the move. */
+    uint8_t* grown = krealloc(p, 48);
+    TEST_ASSERT(grown != NULL, "krealloc grow failed");
+    for (int i = 0; i < 32; i++)
+        TEST_ASSERT(grown[i] == (uint8_t)i, "krealloc lost data on grow");
+    p = grown;
+
+    /* Same class must keep the pointer (no needless copy). */
+    uint8_t* same = krealloc(p, 60);
+    TEST_ASSERT(same == p, "krealloc moved within the same class");
+    p = same;
+
+    /* Grow into a PMM-backed large block, then shrink back to a slab. */
+    uint8_t* big = krealloc(p, 4096);
+    TEST_ASSERT(big != NULL, "krealloc large failed");
+    for (int i = 0; i < 32; i++)
+        TEST_ASSERT(big[i] == (uint8_t)i, "krealloc lost data growing large");
+
+    uint8_t* small = krealloc(big, 16);
+    TEST_ASSERT(small != NULL, "krealloc shrink failed");
+    for (int i = 0; i < 16; i++)
+        TEST_ASSERT(small[i] == (uint8_t)i, "krealloc lost data on shrink");
+    kfree(small);
+
+    /* NULL/zero semantics match malloc/free. */
+    void* fresh = krealloc(NULL, 64);
+    TEST_ASSERT(fresh != NULL, "krealloc(NULL) did not allocate");
+    TEST_ASSERT(krealloc(fresh, 0) == NULL, "krealloc(p, 0) should return NULL");
+}
+
+static void test_heap_stats(void)
+{
+    kheap_stats_t before;
+    kheap_stats_t after;
+    kheap_get_stats(&before);
+
+    void* p = kmalloc(100);
+    TEST_ASSERT(p != NULL, "stats alloc failed");
+    kheap_get_stats(&after);
+    TEST_ASSERT(after.alloc_calls == before.alloc_calls + 1,
+                "alloc call counter did not advance");
+    TEST_ASSERT(after.live_bytes >= before.live_bytes + 100,
+                "live byte counter did not advance");
+
+    kfree(p);
+    kheap_get_stats(&after);
+    TEST_ASSERT(after.free_calls >= before.free_calls + 1,
+                "free call counter did not advance");
+}
+
 void register_heap_tests(void)
 {
     test_register("heap_alloc_free", "basic kmalloc/kfree", test_heap_alloc_free);
     test_register("heap_classes", "all 8 slab size classes", test_heap_size_classes);
     test_register("heap_double_free", "guard rejects double free", test_heap_double_free_rejected);
     test_register("heap_oom", "oversized alloc returns NULL", test_heap_oom_null);
+    test_register("heap_kzalloc", "kzalloc returns zeroed memory", test_heap_kzalloc);
+    test_register("heap_realloc", "krealloc preserves data across classes", test_heap_realloc);
+    test_register("heap_stats", "allocator counters advance", test_heap_stats);
 }
