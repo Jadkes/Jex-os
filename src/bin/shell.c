@@ -1941,16 +1941,45 @@ void execute_command() {
     }
     else if (strcmp(shell_buffer, "heapcheck") == 0) {
         char buf[16];
-        uint32_t used = kheap_get_used();
-        uint32_t free = kheap_get_free();
+        kheap_stats_t st;
+        kheap_get_stats(&st);
+
         terminal_writestring("Heap: slab allocator\n");
         terminal_writestring("  Committed: ");
-        int_to_string((int)used, buf);
+        int_to_string((int)(st.committed_bytes / 1024), buf);
         terminal_writestring(buf);
-        terminal_writestring(" bytes\n  Free:      ");
-        int_to_string((int)free, buf);
+        terminal_writestring(" KB\n  Live:      ");
+        int_to_string((int)(st.live_bytes / 1024), buf);
         terminal_writestring(buf);
-        terminal_writestring(" bytes\n");
+        terminal_writestring(" KB\n  Peak:      ");
+        int_to_string((int)(st.peak_bytes / 1024), buf);
+        terminal_writestring(buf);
+        terminal_writestring(" KB\n  Allocs:    ");
+        int_to_string((int)st.alloc_calls, buf);
+        terminal_writestring(buf);
+        terminal_writestring("  Frees: ");
+        int_to_string((int)st.free_calls, buf);
+        terminal_writestring(buf);
+        terminal_writestring("\n  Slabs:     ");
+        int_to_string((int)st.slab_count, buf);
+        terminal_writestring(buf);
+        terminal_writestring("  Large: ");
+        int_to_string((int)st.large_count, buf);
+        terminal_writestring(buf);
+        terminal_writestring(" (");
+        int_to_string((int)(st.large_bytes / 1024), buf);
+        terminal_writestring(buf);
+        terminal_writestring(" KB)\n");
+        terminal_writestring("PMM: total ");
+        int_to_string((int)(pmm_get_total_memory() / 1024), buf);
+        terminal_writestring(buf);
+        terminal_writestring(" KB, used ");
+        int_to_string((int)(pmm_get_used_memory() / 1024), buf);
+        terminal_writestring(buf);
+        terminal_writestring(" KB, free ");
+        int_to_string((int)(pmm_get_free_memory() / 1024), buf);
+        terminal_writestring(buf);
+        terminal_writestring(" KB\n");
     }
     else if (strcmp(shell_buffer, "stackcheck") == 0) {
         uint32_t esp;
