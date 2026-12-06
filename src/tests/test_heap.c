@@ -124,6 +124,39 @@ static void test_heap_stats(void)
                 "free call counter did not advance");
 }
 
+/*
+ * Force several slabs per class, free every other object, then reallocate.
+ * The partial-list path must return each object at most once; a stale or
+ * duplicated partial entry would alias two live allocations.
+ */
+static void test_heap_slab_fragmentation(void)
+{
+    enum { COUNT = 512 };
+    void* ptrs[COUNT];
+
+    for (int i = 0; i < COUNT; i++) {
+        ptrs[i] = kmalloc(32);
+        TEST_ASSERT(ptrs[i] != NULL, "fragmentation seed alloc failed");
+    }
+
+    for (int i = 0; i < COUNT; i += 2)
+        kfree(ptrs[i]);
+
+    for (int i = 0; i < COUNT; i += 2) {
+        ptrs[i] = kmalloc(32);
+        TEST_ASSERT(ptrs[i] != NULL, "fragmentation realloc failed");
+    }
+
+    for (int i = 0; i < COUNT; i++) {
+        for (int j = i + 1; j < COUNT; j++)
+            TEST_ASSERT(ptrs[i] != ptrs[j],
+                        "slab handed out a live object twice");
+    }
+
+    for (int i = 0; i < COUNT; i++)
+        kfree(ptrs[i]);
+}
+
 void register_heap_tests(void)
 {
     test_register("heap_alloc_free", "basic kmalloc/kfree", test_heap_alloc_free);
@@ -133,4 +166,5 @@ void register_heap_tests(void)
     test_register("heap_kzalloc", "kzalloc returns zeroed memory", test_heap_kzalloc);
     test_register("heap_realloc", "krealloc preserves data across classes", test_heap_realloc);
     test_register("heap_stats", "allocator counters advance", test_heap_stats);
+    test_register("heap_fragmentation", "partial slabs never alias objects", test_heap_slab_fragmentation);
 }
