@@ -26,6 +26,7 @@ static const uint32_t slab_sizes[SLAB_CACHE_COUNT] = {
 
 static slab_cache_t caches[SLAB_CACHE_COUNT];
 static uint32_t total_committed = 0;   /* All slab pages + PMM large allocs */
+static uint32_t free_bytes = 0;        /* Free object bytes inside slabs */
 static kheap_stats_t heap_stats;
 
 /* Smallest slab class whose object fits @size. */
@@ -89,6 +90,7 @@ static slab_t* slab_create(int cache_idx) {
     }
 
     total_committed += SLAB_PAGE_SIZE;
+    free_bytes += slab->obj_count * slab->obj_size;
     heap_stats.slab_count++;
     return slab;
 }
@@ -116,6 +118,7 @@ static void* slab_alloc(int cache_idx) {
     uint32_t* obj = (uint32_t*)(data + idx * slab->obj_size);
     slab->free_head = *obj;
     slab->free_count--;
+    free_bytes -= slab->obj_size;
     slab->inuse[idx >> 3] |= (uint8_t)(1u << (idx & 7));
 
     /* Full slabs leave the partial list but stay on the master list. */
@@ -162,6 +165,7 @@ static int slab_free(slab_cache_t* cache, slab_t* slab, void* ptr) {
     *obj = slab->free_head;
     slab->free_head = idx;
     slab->free_count++;
+    free_bytes += slab->obj_size;
 
     /* A full slab becomes allocatable again; put it at the partial head. */
     if (was_full) {
@@ -375,18 +379,11 @@ uint32_t kheap_get_used(void) {
 }
 
 uint32_t kheap_get_free(void) {
-    uint32_t free_bytes = 0;
     uint32_t flags;
     spin_lock_irqsave(&kheap_lock, &flags);
-    for (int i = 0; i < SLAB_CACHE_COUNT; i++) {
-        slab_t* slab = caches[i].slab_list;
-        while (slab) {
-            free_bytes += slab->free_count * slab->obj_size;
-            slab = slab->next;
-        }
-    }
+    uint32_t free_now = free_bytes;
     spin_unlock_irqrestore(&kheap_lock, flags);
-    return free_bytes;
+    return free_now;
 }
 
 /**
@@ -400,18 +397,10 @@ void kheap_get_stats(kheap_stats_t* out) {
     uint32_t flags;
     spin_lock_irqsave(&kheap_lock, &flags);
 
-    uint32_t slab_count = 0;
-    for (int i = 0; i < SLAB_CACHE_COUNT; i++) {
-        slab_t* slab = caches[i].slab_list;
-        while (slab) {
-            slab_count++;
-            slab = slab->next;
-        }
-    }
-
+    /* slab_count and committed_bytes are maintained incrementally, so the
+     * snapshot does not walk the slab lists. */
     *out = heap_stats;
     out->committed_bytes = total_committed;
-    out->slab_count = slab_count;
 
     spin_unlock_irqrestore(&kheap_lock, flags);
 }
@@ -434,7 +423,8 @@ uint32_t kheap_get_start(void) {
  * Uses a prev pointer instead of &slab->next to avoid
  * -Waddress-of-packed-member on the packed slab_t struct.
  */
-void kheap_reclaim(void) {
+uint32_t kheap_reclaim(void) {
+    uint32_t reclaimed = 0;
     uint32_t flags;
     spin_lock_irqsave(&kheap_lock, &flags);
 
@@ -451,9 +441,11 @@ void kheap_reclaim(void) {
                 else
                     cache->slab_list = slab->next;
                 total_committed -= SLAB_PAGE_SIZE;
+                free_bytes -= slab->obj_count * slab->obj_size;
                 if (heap_stats.slab_count > 0)
                     heap_stats.slab_count--;
                 pmm_free_blocks(slab, 1);
+                reclaimed++;
             } else {
                 prev = slab;
             }
@@ -474,6 +466,7 @@ void kheap_reclaim(void) {
     }
 
     spin_unlock_irqrestore(&kheap_lock, flags);
+    return reclaimed;
 }
 
 void* memcpy(void* dest, const void* src, size_t n) {

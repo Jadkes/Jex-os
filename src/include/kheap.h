@@ -34,6 +34,7 @@ typedef struct slab {
     uint32_t        obj_count;  /* Total objects in this slab */
     uint32_t        free_count; /* Number of free objects remaining */
     uint32_t        free_head;  /* Index of first free object (0xFFFFFFFF = empty) */
+    uint32_t        pad;        /* Header is 64 bytes: payload stays 16-aligned */
     uint8_t         inuse[SLAB_BITMAP_BYTES]; /* 1 = allocated, 0 = free */
 } __attribute__((packed)) slab_t;
 
@@ -71,7 +72,7 @@ typedef struct {
 /* Heap API */
 void init_kheap(void);
 uint32_t kheap_get_free(void);
-void     kheap_reclaim(void);
+uint32_t kheap_reclaim(void);
 void     kheap_get_stats(kheap_stats_t* out);
 
 /* Legacy API */
