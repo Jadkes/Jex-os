@@ -29,6 +29,7 @@ Doxyfile
 docs/*
 !docs/jexfs-v3.md
 !docs/gfx.md
+!docs/mm-overhaul.md
 
 # Tool config
 .sisyphus/
