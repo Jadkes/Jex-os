@@ -2,7 +2,8 @@
  * @file kheap.c
  * @brief Kernel Heap — power-of-2 slab allocator with PMM fallback.
  *
- * 8 size classes (16B–2048B). Intra-slab free list for O(1) alloc/free.
+ * 8 size classes (16B–2048B). Intra-slab free list plus a per-cache
+ * partial-slab list for O(1) alloc/free; full slabs are never scanned.
  * Slab header at page start for O(1) kfree via page-mask + magic check.
  * Allocations > 2048 bytes go to PMM with LARGE_MAGIC header.
  * String utilities in the second half of the file are kept for linking.
@@ -59,6 +60,7 @@ static void init_caches(void) {
     for (int i = 0; i < SLAB_CACHE_COUNT; i++) {
         caches[i].obj_size = slab_sizes[i];
         caches[i].slab_list = NULL;
+        caches[i].partial = NULL;
         caches[i].objs_per_slab =
             (SLAB_PAGE_SIZE - sizeof(slab_t)) / slab_sizes[i];
     }
@@ -72,6 +74,7 @@ static slab_t* slab_create(int cache_idx) {
 
     slab->magic = SLAB_MAGIC;
     slab->next = NULL;
+    slab->partial_next = NULL;
     slab->obj_size = cache->obj_size;
     slab->obj_count = cache->objs_per_slab;
     slab->free_count = cache->objs_per_slab;
@@ -92,19 +95,17 @@ static slab_t* slab_create(int cache_idx) {
 
 static void* slab_alloc(int cache_idx) {
     slab_cache_t* cache = &caches[cache_idx];
-    slab_t* slab = cache->slab_list;
+    slab_t* slab = cache->partial;
 
-    /* Walk the list to find a slab with free objects */
-    while (slab && slab->free_count == 0) {
-        slab = slab->next;
-    }
-
-    /* No space — allocate a new slab from PMM */
+    /* The partial list only holds slabs with free objects, so allocation
+     * never walks past full slabs. */
     if (!slab) {
         slab = slab_create(cache_idx);
         if (!slab) return NULL;
         slab->next = cache->slab_list;
         cache->slab_list = slab;
+        slab->partial_next = cache->partial;   /* NULL */
+        cache->partial = slab;
     }
 
     /* Pop from free list: object stores index of next free object */
@@ -117,10 +118,26 @@ static void* slab_alloc(int cache_idx) {
     slab->free_count--;
     slab->inuse[idx >> 3] |= (uint8_t)(1u << (idx & 7));
 
+    /* Full slabs leave the partial list but stay on the master list. */
+    if (slab->free_count == 0) {
+        cache->partial = slab->partial_next;
+        slab->partial_next = NULL;
+    }
+
     return (void*)obj;
 }
 
-static int slab_free(slab_t* slab, void* ptr) {
+/* Map a slab's object size back to its cache.  Eight entries, so this is
+ * still constant time and avoids storing an index in every header. */
+static int cache_index_for_size(uint32_t obj_size) {
+    for (int i = 0; i < SLAB_CACHE_COUNT; i++) {
+        if (slab_sizes[i] == obj_size)
+            return i;
+    }
+    return -1;
+}
+
+static int slab_free(slab_cache_t* cache, slab_t* slab, void* ptr) {
     uint8_t* data = (uint8_t*)((uint32_t)slab + sizeof(slab_t));
     uint32_t offset = (uint32_t)ptr - (uint32_t)data;
     uint32_t idx = offset / slab->obj_size;
@@ -137,12 +154,20 @@ static int slab_free(slab_t* slab, void* ptr) {
         return 0;
     }
 
+    int was_full = (slab->free_count == 0);
+
     /* Push onto free list */
     slab->inuse[idx >> 3] &= (uint8_t)~(1u << (idx & 7));
     uint32_t* obj = (uint32_t*)(data + idx * slab->obj_size);
     *obj = slab->free_head;
     slab->free_head = idx;
     slab->free_count++;
+
+    /* A full slab becomes allocatable again; put it at the partial head. */
+    if (was_full) {
+        slab->partial_next = cache->partial;
+        cache->partial = slab;
+    }
     return 1;
 }
 
@@ -303,8 +328,13 @@ void kfree(void* ptr) {
     }
 
     if (slab->magic == SLAB_MAGIC) {
-        if (slab_free(slab, ptr))
+        int cache_idx = cache_index_for_size(slab->obj_size);
+        if (cache_idx < 0) {
+            pr_warn("bad free %p (slab %p, unknown object size %u, caller %p)\n",
+                    ptr, slab, slab->obj_size, __builtin_return_address(0));
+        } else if (slab_free(&caches[cache_idx], slab, ptr)) {
             stats_note_free(slab->obj_size);
+        }
     } else if (slab->magic == LARGE_MAGIC) {
         large_hdr_t* hdr = (large_hdr_t*)slab;
         stats_note_free(hdr->size);
@@ -428,6 +458,18 @@ void kheap_reclaim(void) {
                 prev = slab;
             }
             slab = next;
+        }
+
+        /* Removed slabs may have been on the partial list; rebuild it
+         * from the surviving master list in one pass. */
+        cache->partial = NULL;
+        for (slab = cache->slab_list; slab; slab = slab->next) {
+            if (slab->free_count > 0) {
+                slab->partial_next = cache->partial;
+                cache->partial = slab;
+            } else {
+                slab->partial_next = NULL;
+            }
         }
     }
 

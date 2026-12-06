@@ -23,12 +23,13 @@
  * alone cannot detect freeing the SAME object twice (the over-free
  * count check only trips when every object is already free), and one
  * duplicated index silently aliases two allocations.  32 bytes covers
- * the largest slab this allocator can build (254 x 16B objects). */
+ * the largest slab this allocator can build (252 x 16B objects). */
 #define SLAB_BITMAP_BYTES 32
 
 typedef struct slab {
     uint32_t        magic;      /* SLAB_MAGIC or LARGE_MAGIC */
-    struct slab*    next;       /* Next slab in cache's linked list */
+    struct slab*    next;       /* Next slab in cache's master list */
+    struct slab*    partial_next; /* Next slab with free objects */
     uint32_t        obj_size;   /* Size of each object in bytes */
     uint32_t        obj_count;  /* Total objects in this slab */
     uint32_t        free_count; /* Number of free objects remaining */
@@ -37,7 +38,8 @@ typedef struct slab {
 } __attribute__((packed)) slab_t;
 
 typedef struct {
-    slab_t*     slab_list;      /* Linked list of all slabs in this cache */
+    slab_t*     slab_list;      /* Master list of all slabs (stats/reclaim) */
+    slab_t*     partial;        /* Slabs with free objects; alloc takes head */
     uint32_t    obj_size;       /* Object size for this cache */
     uint32_t    objs_per_slab;  /* Precomputed: (4096 - sizeof(slab_t)) / obj_size */
 } slab_cache_t;
