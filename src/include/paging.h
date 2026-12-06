@@ -203,6 +203,18 @@ page_directory_t* clone_page_directory(page_directory_t* src);
 void paging_unmap_page(void* virtualaddr);
 
 /**
+ * @brief Unmap a virtual page and return its backing physical frame.
+ *
+ * Clears the PTE and flushes the TLB entry.  Returns NULL when the page
+ * is not present (no page table, or no present PTE), so callers can free
+ * the frame conditionally.
+ *
+ * @param virtualaddr Virtual address of the page to unmap.
+ * @return Physical address of the removed frame, or NULL if unmapped.
+ */
+void* paging_unmap_page_phys(void* virtualaddr);
+
+/**
  * @brief Test whether a virtual address is mapped in the current page directory.
  *
  * Read-only probe: never allocates or faults.  Used by the syscall layer to

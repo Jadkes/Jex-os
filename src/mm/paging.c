@@ -286,6 +286,32 @@ void paging_unmap_page(void* virtualaddr) {
 }
 
 /**
+ * @brief Unmap a virtual page and return the physical frame behind it.
+ *
+ * Zeroes the whole PTE rather than only clearing present, so stale rw/user
+ * bits cannot leak into a later remap.  The caller owns the returned frame
+ * and is expected to return it to the PMM.
+ */
+void* paging_unmap_page_phys(void* virtualaddr) {
+    uint32_t pdindex = (uint32_t)virtualaddr >> 22;
+    uint32_t ptindex = ((uint32_t)virtualaddr >> 12) & 0x03FF;
+
+    page_directory_t* dir = current_page_dir();
+    if (!dir->tables[pdindex].present)
+        return NULL;
+
+    page_table_t* table = (page_table_t*)PTE_PTR(pdindex);
+    if (!table->pages[ptindex].present)
+        return NULL;
+
+    uint32_t frame = (uint32_t)table->pages[ptindex].frame << 12;
+    memset(&table->pages[ptindex], 0, sizeof(table->pages[ptindex]));
+
+    asm volatile("invlpg (%0)" :: "r"(virtualaddr));
+    return (void*)frame;
+}
+
+/**
  * @brief Map a page in a specific page directory.
  * Like map_page() but targets an explicit directory instead of the current one.
  */
