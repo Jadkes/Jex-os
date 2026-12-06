@@ -814,6 +814,7 @@ static int resolve_nolock(uint32_t base, const char *path, int follow_final,
 {
     char *work;
     char *spare;
+    char *scratch;
     char name[JEXFS3_NAME_MAX + 1];
     char *current_path;
     size_t path_len;
@@ -837,6 +838,7 @@ static int resolve_nolock(uint32_t base, const char *path, int follow_final,
     }
     memcpy(work, path, path_len + 1);
     current_path = work;
+    scratch = spare;
     current = path[0] == '/' ? fs3_sb.root_inode : base;
 
     while (current_path[pos] == '/')
@@ -927,12 +929,12 @@ static int resolve_nolock(uint32_t base, const char *path, int follow_final,
                 rc = -ENAMETOOLONG;
                 goto out;
             }
-            rc = read_nolock(&child_inode, spare, (uint32_t)target_len, 0);
+            rc = read_nolock(&child_inode, scratch, (uint32_t)target_len, 0);
             if (rc != (int)target_len) {
                 rc = rc < 0 ? rc : -EIO;
                 goto out;
             }
-            if (spare[0] == '/')
+            if (scratch[0] == '/')
                 current = fs3_sb.root_inode;
 
             rest_len = is_last ? 0 : strlen(current_path + pos);
@@ -942,19 +944,19 @@ static int resolve_nolock(uint32_t base, const char *path, int follow_final,
                 goto out;
             }
             if (rest_len != 0) {
-                spare[target_len] = '/';
-                memcpy(spare + target_len + 1, current_path + pos,
+                scratch[target_len] = '/';
+                memcpy(scratch + target_len + 1, current_path + pos,
                        rest_len + 1);
             } else {
-                spare[target_len] = '\0';
+                scratch[target_len] = '\0';
             }
 
-            /* Swap the buffers; the old path is now the spare. */
+            /* Swap the buffers; the old path is now the scratch. */
             {
                 char *tmp = current_path;
 
-                current_path = spare;
-                spare = tmp;
+                current_path = scratch;
+                scratch = tmp;
             }
             pos = 0;
             while (current_path[pos] == '/')
