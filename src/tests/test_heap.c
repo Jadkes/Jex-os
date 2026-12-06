@@ -157,6 +157,50 @@ static void test_heap_slab_fragmentation(void)
         kfree(ptrs[i]);
 }
 
+/*
+ * Every 2048-byte allocation gets its own slab (one object per page).
+ * Freeing them leaves empty slabs cached on the master list; reclaim must
+ * return each one to the PMM and keep the stats counters consistent.
+ */
+static void test_heap_reclaim(void)
+{
+    enum { COUNT = 8 };
+    void* ptrs[COUNT];
+    kheap_stats_t before;
+    kheap_stats_t after;
+
+    /* Drop empty slabs left by earlier tests so the counts below are exact. */
+    kheap_reclaim();
+    kheap_get_stats(&before);
+
+    for (int i = 0; i < COUNT; i++) {
+        ptrs[i] = kmalloc(2048);
+        TEST_ASSERT(ptrs[i] != NULL, "reclaim seed alloc failed");
+    }
+
+    kheap_get_stats(&after);
+    TEST_ASSERT(after.slab_count == before.slab_count + COUNT,
+                "slab counter did not track new slabs");
+
+    for (int i = 0; i < COUNT; i++)
+        kfree(ptrs[i]);
+
+    kheap_get_stats(&after);
+    TEST_ASSERT(after.slab_count == before.slab_count + COUNT,
+                "empty slabs should stay cached until reclaim");
+
+    uint32_t freed = kheap_reclaim();
+    TEST_ASSERT(freed == COUNT, "reclaim returned the wrong slab count");
+
+    kheap_get_stats(&after);
+    TEST_ASSERT(after.slab_count == before.slab_count,
+                "reclaim did not drop the slab counter");
+
+    void* again = kmalloc(2048);
+    TEST_ASSERT(again != NULL, "allocator dead after reclaim");
+    kfree(again);
+}
+
 void register_heap_tests(void)
 {
     test_register("heap_alloc_free", "basic kmalloc/kfree", test_heap_alloc_free);
@@ -167,4 +211,5 @@ void register_heap_tests(void)
     test_register("heap_realloc", "krealloc preserves data across classes", test_heap_realloc);
     test_register("heap_stats", "allocator counters advance", test_heap_stats);
     test_register("heap_fragmentation", "partial slabs never alias objects", test_heap_slab_fragmentation);
+    test_register("heap_reclaim", "empty slabs return to PMM", test_heap_reclaim);
 }
