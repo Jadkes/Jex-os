@@ -61,6 +61,10 @@ uint8_t pmm_bitmap[BITMAP_SIZE] __attribute__((aligned(4)));
 uint32_t used_blocks = 0;
 uint32_t max_blocks = TOTAL_BLOCKS;
 
+/* Next-fit cursor: resume the single-frame scan where the last allocation
+ * stopped so the reserved low range is not re-walked on every alloc. */
+static uint32_t last_free_frame;
+
 /* Actual RAM detected from the bootloader (mmap, mem info, or fallback).
  * The bitmap spans 4GB of address space, so this is what 'free' reports
  * as total rather than the address-space span. */
@@ -99,19 +103,41 @@ static int bitmap_test(int bit) {
  * 
  * @return The index of the first free block, or -1 if none found.
  */
-static int bitmap_first_free() {
-    for (uint32_t i = 0; i < TOTAL_BLOCKS / 32; i++) {
-        uint32_t* ptr = (uint32_t*)&pmm_bitmap[i*4];
-        /* If the 32-bit chunk is 0xFFFFFFFF, all 32 blocks are used */
-        if (*ptr != 0xFFFFFFFF) {
-            for (int j = 0; j < 32; j++) {
-                int bit = i * 32 + j;
-                if (!bitmap_test(bit))
-                    return bit;
+static int bitmap_first_free_from(uint32_t start) {
+    if (start >= TOTAL_BLOCKS) start = 0;
+
+    /* Two passes: [start, end) then [0, start) so a caller parked near
+     * the top of RAM still finds the low frames freed earlier. */
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t lo = (pass == 0) ? start : 0;
+        uint32_t hi = (pass == 0) ? TOTAL_BLOCKS : start;
+        uint32_t i = lo;
+
+        /* Word scan is only valid on a 32-bit boundary; clear the ragged
+         * head one bit at a time. */
+        while (i < hi && (i & 31)) {
+            if (!bitmap_test(i)) return (int)i;
+            i++;
+        }
+        for (; i + 32 <= hi; i += 32) {
+            uint32_t* chunk = (uint32_t*)&pmm_bitmap[i / 8];
+            if (*chunk != 0xFFFFFFFF) {
+                for (int j = 0; j < 32; j++) {
+                    if (!bitmap_test(i + j)) return (int)(i + j);
+                }
             }
+        }
+        for (; i < hi; i++) {
+            if (!bitmap_test(i)) return (int)i;
         }
     }
     return -1;
+}
+
+/* Next-fit: resume where the last single-frame allocation ended instead
+ * of rescanning the reserved low range on every call. */
+static int bitmap_first_free() {
+    return bitmap_first_free_from(last_free_frame);
 }
 
 /**
@@ -289,6 +315,7 @@ void* pmm_alloc_block() {
 
     bitmap_set(frame);
     used_blocks++;
+    last_free_frame = ((uint32_t)frame + 1 >= TOTAL_BLOCKS) ? 0 : (uint32_t)frame + 1;
     spin_unlock_irqrestore(&pmm_lock, flags);
 
     return (void*)(frame * BLOCK_SIZE);
@@ -332,7 +359,11 @@ void pmm_free_block(void* p) {
     uint32_t frame = addr / PMM_BLOCK_SIZE;
 
     /* Bounds check: reject addresses outside managed range */
-    if (frame >= max_blocks) return;
+    if (frame >= max_blocks) {
+        pr_warn("free of out-of-range frame 0x%x (caller %p)\n",
+                addr, __builtin_return_address(0));
+        return;
+    }
 
     if (is_kernel_image_frame(frame)) {
         pr_crit("refusing to free kernel frame 0x%x (caller %p)\n",
@@ -345,6 +376,11 @@ void pmm_free_block(void* p) {
     if (bitmap_test(frame)) {
         bitmap_unset(frame);
         used_blocks--;
+        /* Make the freshly freed frame the next allocation target. */
+        last_free_frame = frame;
+    } else {
+        pr_warn("double free of frame 0x%x (caller %p)\n",
+                addr, __builtin_return_address(0));
     }
     spin_unlock_irqrestore(&pmm_lock, flags);
 }
@@ -361,7 +397,12 @@ void pmm_free_blocks(void* p, uint32_t count) {
     uint32_t flags;
     spin_lock_irqsave(&pmm_lock, &flags);
     for (uint32_t i = 0; i < count; i++) {
-        if (frame + i >= max_blocks) break; /* Bounds check */
+        if (frame + i >= max_blocks) {
+            pr_warn("free of out-of-range frame 0x%x (%u frames from 0x%x, caller %p)\n",
+                    (frame + i) * BLOCK_SIZE, count, addr,
+                    __builtin_return_address(0));
+            break;
+        }
         if (is_kernel_image_frame(frame + i)) {
             pr_crit("refusing to free kernel frame 0x%x (%u frames from 0x%x, caller %p)\n",
                     (frame + i) * BLOCK_SIZE, count, addr,
@@ -371,8 +412,13 @@ void pmm_free_blocks(void* p, uint32_t count) {
         if (bitmap_test(frame + i)) {
             bitmap_unset(frame + i);
             used_blocks--;
+        } else {
+            pr_warn("double free of frame 0x%x (%u frames from 0x%x, caller %p)\n",
+                    (frame + i) * BLOCK_SIZE, count, addr,
+                    __builtin_return_address(0));
         }
     }
+    last_free_frame = frame;
     spin_unlock_irqrestore(&pmm_lock, flags);
 }
 
