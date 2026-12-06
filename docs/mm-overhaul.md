@@ -91,15 +91,23 @@ Files: `src/bin/shell.c`.
 ## Outcome
 
 - PMM now picks up from a next-fit cursor, resets it on free, and warns on
-  out-of-range/double frees instead of silently ignoring them.
+  out-of-range/double frees instead of silently ignoring them. The bitmap word
+  scan uses `ctz` on the inverted word, so a mostly-full word yields the first
+  free frame in one instruction instead of 32 bit tests.
 - kheap has `kzalloc`/`krealloc`, locked stats readers, and a `kheap_stats_t`
   snapshot (alloc/free calls, live/peak bytes, committed, large count/bytes,
   slab count). `krealloc` reuses the block when it stays in the same slab class
   or large-block page budget, otherwise copies `min(old, new)`.
+- Free bytes and slab count are maintained incrementally, so `kheap_get_free()`
+  and `kheap_get_stats()` are O(1) and no longer walk every slab.
+- The slab header is padded to 64 bytes, keeping every object 16-byte aligned
+  (four bytes of padding, no object-count loss for the classes in use).
 - Slab caches keep a partial-slab list. Allocation always pops a slab that has
   free objects, so it never walks past full slabs; freeing the last object in a
   full slab re-inserts it at the partial head. Object alloc and free are both
   O(1) (free still does a constant 8-entry size-to-cache lookup).
+- `kheap_reclaim()` returns the number of slabs returned and keeps the free-byte
+  and slab counters consistent; `heaptrim` exposes it from the shell.
 - Contiguous PMM allocation (`count > 1`) remains a linear bitmap scan. A
   cursor-offset scan can miss runs that straddle the cursor, so correctness was
   preferred over a marginal gain there; single-frame allocation is next-fit.
@@ -120,8 +128,8 @@ two buffers now stay in stable `work`/`spare` bases and only the `current_path`
 double-free warning disappeared after the fix).
 
 New regression tests: `heap_kzalloc`, `heap_realloc`, `heap_stats`,
-`pmm_next_fit`, `pmm_contiguous` (the old `pmm_alloc` test also leaked its
-frame and now frees it).
+`heap_fragmentation`, `heap_reclaim`, `pmm_next_fit`, `pmm_contiguous` (the old
+`pmm_alloc` test also leaked its frame and now frees it).
 
 ## Verification
 
@@ -148,5 +156,9 @@ Split dependency-first, one concern each:
 6. `tests: cover the new MM APIs and next-fit reuse`
 7. `mm/kheap: keep a partial-slab list for O(1) allocation`
 8. `tests: stress partial-slab reuse under fragmentation`
+9. `mm/pmm: find the first free frame with ctz`
+10. `mm/kheap: keep O(1) stats and 16-byte-align slab objects`
+11. `shell: expose heaptrim and free heap bytes`
+12. `tests: cover empty-slab reclaim`
 
 Do not include unrelated files (e.g. `src/apps/music.c`).
