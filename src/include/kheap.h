@@ -45,15 +45,37 @@ typedef struct {
 typedef struct {
     uint32_t magic;             /* LARGE_MAGIC */
     uint32_t pages;             /* Number of 4KB pages allocated */
+    uint32_t size;              /* Caller-requested size, for realloc/stats */
+    uint32_t reserved;          /* Keep the payload 8-byte aligned */
 } large_hdr_t;
+
+/**
+ * @brief Allocator statistics snapshot.
+ *
+ * Filled by kheap_get_stats(); byte counters reflect live allocations
+ * (usable size, not the requested rounding for slab classes).
+ */
+typedef struct {
+    uint32_t alloc_calls;       /* Successful kmalloc/kzalloc calls */
+    uint32_t free_calls;        /* Successful kfree calls */
+    uint32_t live_bytes;        /* Bytes currently handed to callers */
+    uint32_t peak_bytes;        /* High-water mark of live_bytes */
+    uint32_t committed_bytes;   /* Pages committed to the allocator */
+    uint32_t large_bytes;       /* Committed bytes in PMM-backed large blocks */
+    uint32_t large_count;       /* Live large allocations */
+    uint32_t slab_count;        /* Slab pages currently in the caches */
+} kheap_stats_t;
 
 /* Heap API */
 void init_kheap(void);
 uint32_t kheap_get_free(void);
 void     kheap_reclaim(void);
+void     kheap_get_stats(kheap_stats_t* out);
 
 /* Legacy API */
 void *kmalloc(size_t size);
+void *kzalloc(size_t size);
+void *krealloc(void *p, size_t size);
 void kfree(void *p);
 uint32_t kheap_get_used(void);
 uint32_t kheap_get_start(void);

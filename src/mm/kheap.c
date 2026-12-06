@@ -25,6 +25,35 @@ static const uint32_t slab_sizes[SLAB_CACHE_COUNT] = {
 
 static slab_cache_t caches[SLAB_CACHE_COUNT];
 static uint32_t total_committed = 0;   /* All slab pages + PMM large allocs */
+static kheap_stats_t heap_stats;
+
+/* Smallest slab class whose object fits @size. */
+static int class_to_index(size_t size) {
+    int idx = 0;
+    while (idx < SLAB_CACHE_COUNT - 1 && slab_sizes[idx] < size)
+        idx++;
+    return idx;
+}
+
+/* Pages needed for a large (PMM-backed) allocation including its header. */
+static uint32_t large_pages_for(size_t size) {
+    uint32_t total = (uint32_t)size + (uint32_t)sizeof(large_hdr_t);
+    return (total + SLAB_PAGE_SIZE - 1) / SLAB_PAGE_SIZE;
+}
+
+/* Stats helpers assume kheap_lock is held. */
+static void stats_note_alloc(uint32_t bytes) {
+    heap_stats.alloc_calls++;
+    heap_stats.live_bytes += bytes;
+    if (heap_stats.live_bytes > heap_stats.peak_bytes)
+        heap_stats.peak_bytes = heap_stats.live_bytes;
+}
+
+static void stats_note_free(uint32_t bytes) {
+    heap_stats.free_calls++;
+    heap_stats.live_bytes = (heap_stats.live_bytes >= bytes)
+        ? heap_stats.live_bytes - bytes : 0;
+}
 
 static void init_caches(void) {
     for (int i = 0; i < SLAB_CACHE_COUNT; i++) {
@@ -57,6 +86,7 @@ static slab_t* slab_create(int cache_idx) {
     }
 
     total_committed += SLAB_PAGE_SIZE;
+    heap_stats.slab_count++;
     return slab;
 }
 
@@ -90,7 +120,7 @@ static void* slab_alloc(int cache_idx) {
     return (void*)obj;
 }
 
-static void slab_free(slab_t* slab, void* ptr) {
+static int slab_free(slab_t* slab, void* ptr) {
     uint8_t* data = (uint8_t*)((uint32_t)slab + sizeof(slab_t));
     uint32_t offset = (uint32_t)ptr - (uint32_t)data;
     uint32_t idx = offset / slab->obj_size;
@@ -101,8 +131,11 @@ static void slab_free(slab_t* slab, void* ptr) {
     if ((int32_t)offset < 0 ||
         offset % slab->obj_size != 0 ||
         idx >= slab->obj_count ||
-        !(slab->inuse[idx >> 3] & (1u << (idx & 7))))
-        return;
+        !(slab->inuse[idx >> 3] & (1u << (idx & 7)))) {
+        pr_warn("bad free %p (slab %p, size %u, caller %p)\n",
+                ptr, slab, slab->obj_size, __builtin_return_address(0));
+        return 0;
+    }
 
     /* Push onto free list */
     slab->inuse[idx >> 3] &= (uint8_t)~(1u << (idx & 7));
@@ -110,6 +143,7 @@ static void slab_free(slab_t* slab, void* ptr) {
     *obj = slab->free_head;
     slab->free_head = idx;
     slab->free_count++;
+    return 1;
 }
 
 static slab_t* ptr_to_slab(void* ptr) {
@@ -136,8 +170,7 @@ void* kmalloc(size_t size) {
 
     /* Large allocation via PMM (> SLAB_MAX_SIZE) */
     if (size > SLAB_MAX_SIZE) {
-        uint32_t total = size + sizeof(large_hdr_t);
-        uint32_t pages = (total + SLAB_PAGE_SIZE - 1) / SLAB_PAGE_SIZE;
+        uint32_t pages = large_pages_for(size);
         large_hdr_t* hdr = (large_hdr_t*)pmm_alloc_blocks(pages);
         if (!hdr) {
             spin_unlock_irqrestore(&kheap_lock, flags);
@@ -146,19 +179,105 @@ void* kmalloc(size_t size) {
 
         hdr->magic = LARGE_MAGIC;
         hdr->pages = pages;
+        hdr->size = (uint32_t)size;
         total_committed += pages * SLAB_PAGE_SIZE;
+        heap_stats.large_bytes += pages * SLAB_PAGE_SIZE;
+        heap_stats.large_count++;
+        stats_note_alloc((uint32_t)size);
         spin_unlock_irqrestore(&kheap_lock, flags);
         return (void*)((uint32_t)hdr + sizeof(large_hdr_t));
     }
 
     /* Find the smallest cache class that fits this size */
-    int idx = 0;
-    while (idx < SLAB_CACHE_COUNT - 1 && slab_sizes[idx] < size) {
-        idx++;
-    }
+    int idx = class_to_index(size);
     void* obj = slab_alloc(idx);
+    if (obj)
+        stats_note_alloc(slab_sizes[idx]);
     spin_unlock_irqrestore(&kheap_lock, flags);
     return obj;
+}
+
+/**
+ * @brief Allocate zeroed kernel memory.
+ *
+ * @param size Number of bytes to allocate.
+ * @return Pointer to zeroed memory, or NULL.
+ */
+void* kzalloc(size_t size) {
+    void* ptr = kmalloc(size);
+    if (ptr)
+        memset(ptr, 0, size);
+    return ptr;
+}
+
+/**
+ * @brief Resize a kernel allocation.
+ *
+ * Reuses the existing block when the request fits the same slab class or
+ * the same large-block page budget; otherwise allocates, copies the smaller
+ * of the old and new sizes, and frees the old block.
+ *
+ * @param p    Existing allocation (NULL acts like kmalloc).
+ * @param size New size (0 acts like kfree and returns NULL).
+ * @return Pointer to the resized block, or NULL on failure/OOM.
+ */
+void* krealloc(void* p, size_t size) {
+    if (!p) return kmalloc(size);
+    if (size == 0) {
+        kfree(p);
+        return NULL;
+    }
+
+    uint32_t flags;
+    spin_lock_irqsave(&kheap_lock, &flags);
+
+    slab_t* slab = ptr_to_slab(p);
+    if (!slab) {
+        spin_unlock_irqrestore(&kheap_lock, flags);
+        return NULL;
+    }
+
+    uint32_t old_usable;
+
+    if (slab->magic == SLAB_MAGIC) {
+        old_usable = slab->obj_size;
+        if (size <= SLAB_MAX_SIZE &&
+            slab_sizes[class_to_index(size)] == old_usable) {
+            spin_unlock_irqrestore(&kheap_lock, flags);
+            return p;   /* Same slab class: no move needed. */
+        }
+    } else if (slab->magic == LARGE_MAGIC) {
+        large_hdr_t* hdr = (large_hdr_t*)slab;
+        old_usable = hdr->size;
+        if (size > SLAB_MAX_SIZE && large_pages_for(size) == hdr->pages) {
+            /* Same page budget: resize in place. */
+            uint32_t new_size = (uint32_t)size;
+            if (new_size > hdr->size) {
+                heap_stats.live_bytes += new_size - hdr->size;
+                if (heap_stats.live_bytes > heap_stats.peak_bytes)
+                    heap_stats.peak_bytes = heap_stats.live_bytes;
+            } else {
+                heap_stats.live_bytes -= hdr->size - new_size;
+            }
+            hdr->size = new_size;
+            spin_unlock_irqrestore(&kheap_lock, flags);
+            return p;
+        }
+    } else {
+        spin_unlock_irqrestore(&kheap_lock, flags);
+        return NULL;
+    }
+
+    spin_unlock_irqrestore(&kheap_lock, flags);
+
+    void* replacement = kmalloc(size);
+    if (!replacement)
+        return NULL;   /* Original block is left untouched. */
+
+    uint32_t copy = (old_usable < size) ? old_usable : (uint32_t)size;
+    memcpy(replacement, p, copy);
+    kfree(p);
+    return replacement;
 }
 
 /**
@@ -184,10 +303,18 @@ void kfree(void* ptr) {
     }
 
     if (slab->magic == SLAB_MAGIC) {
-        slab_free(slab, ptr);
+        if (slab_free(slab, ptr))
+            stats_note_free(slab->obj_size);
     } else if (slab->magic == LARGE_MAGIC) {
         large_hdr_t* hdr = (large_hdr_t*)slab;
+        stats_note_free(hdr->size);
         total_committed -= hdr->pages * SLAB_PAGE_SIZE;
+        if (heap_stats.large_bytes >= hdr->pages * SLAB_PAGE_SIZE)
+            heap_stats.large_bytes -= hdr->pages * SLAB_PAGE_SIZE;
+        else
+            heap_stats.large_bytes = 0;
+        if (heap_stats.large_count > 0)
+            heap_stats.large_count--;
         pmm_free_blocks(hdr, hdr->pages);
     }
     spin_unlock_irqrestore(&kheap_lock, flags);
@@ -210,11 +337,17 @@ static void init_kheap_wrapper(void) {
 early_init(init_kheap_wrapper);
 
 uint32_t kheap_get_used(void) {
-    return total_committed;
+    uint32_t flags;
+    spin_lock_irqsave(&kheap_lock, &flags);
+    uint32_t used = total_committed;
+    spin_unlock_irqrestore(&kheap_lock, flags);
+    return used;
 }
 
 uint32_t kheap_get_free(void) {
     uint32_t free_bytes = 0;
+    uint32_t flags;
+    spin_lock_irqsave(&kheap_lock, &flags);
     for (int i = 0; i < SLAB_CACHE_COUNT; i++) {
         slab_t* slab = caches[i].slab_list;
         while (slab) {
@@ -222,7 +355,35 @@ uint32_t kheap_get_free(void) {
             slab = slab->next;
         }
     }
+    spin_unlock_irqrestore(&kheap_lock, flags);
     return free_bytes;
+}
+
+/**
+ * @brief Copy a consistent allocator statistics snapshot.
+ *
+ * @param out Destination (must not be NULL).
+ */
+void kheap_get_stats(kheap_stats_t* out) {
+    if (!out) return;
+
+    uint32_t flags;
+    spin_lock_irqsave(&kheap_lock, &flags);
+
+    uint32_t slab_count = 0;
+    for (int i = 0; i < SLAB_CACHE_COUNT; i++) {
+        slab_t* slab = caches[i].slab_list;
+        while (slab) {
+            slab_count++;
+            slab = slab->next;
+        }
+    }
+
+    *out = heap_stats;
+    out->committed_bytes = total_committed;
+    out->slab_count = slab_count;
+
+    spin_unlock_irqrestore(&kheap_lock, flags);
 }
 
 /**
@@ -244,6 +405,9 @@ uint32_t kheap_get_start(void) {
  * -Waddress-of-packed-member on the packed slab_t struct.
  */
 void kheap_reclaim(void) {
+    uint32_t flags;
+    spin_lock_irqsave(&kheap_lock, &flags);
+
     for (int i = 0; i < SLAB_CACHE_COUNT; i++) {
         slab_cache_t* cache = &caches[i];
         slab_t* prev = NULL;
@@ -257,6 +421,8 @@ void kheap_reclaim(void) {
                 else
                     cache->slab_list = slab->next;
                 total_committed -= SLAB_PAGE_SIZE;
+                if (heap_stats.slab_count > 0)
+                    heap_stats.slab_count--;
                 pmm_free_blocks(slab, 1);
             } else {
                 prev = slab;
@@ -264,6 +430,8 @@ void kheap_reclaim(void) {
             slab = next;
         }
     }
+
+    spin_unlock_irqrestore(&kheap_lock, flags);
 }
 
 void* memcpy(void* dest, const void* src, size_t n) {
