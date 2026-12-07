@@ -482,12 +482,20 @@ page_directory_t* clone_page_directory(page_directory_t* src) {
     return dst;
 
 oom_cleanup:
-    /* Free all allocated page table frames.
-     * User pages within partially-built tables are leaked — acceptable
-     * for OOM (system is out of memory and will likely halt anyway). */
+    /* Free the user pages copied into partially-built tables, then the
+     * table frames themselves.  Kernel PTEs in these tables are shared
+     * with the source and carry no user bit; the PTE[0] self-map is also
+     * non-user, so walking for present+user only touches our own copies. */
     for (int i = 0; i < 1024; i++) {
-        if (alloc_pt_frames[i])
-            pmm_free_block((void*)(uint32_t)alloc_pt_frames[i]);
+        if (!alloc_pt_frames[i])
+            continue;
+        uint32_t* pt = (uint32_t*)(uint32_t)alloc_pt_frames[i];
+        for (int j = 0; j < 1024; j++) {
+            uint32_t pte = pt[j];
+            if ((pte & 1) && (pte & 4))
+                pmm_free_block((void*)(pte & 0xFFFFF000));
+        }
+        pmm_free_block((void*)(uint32_t)alloc_pt_frames[i]);
     }
     pmm_free_block(new_dir_frame);
     return NULL;
