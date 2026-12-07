@@ -331,7 +331,8 @@ void* pmm_alloc_blocks(uint32_t count) {
     uint32_t flags;
     spin_lock_irqsave(&pmm_lock, &flags);
 
-    if (used_blocks + count > max_blocks) {
+    if (count == 0 || used_blocks >= max_blocks ||
+        count > max_blocks - used_blocks) {
         spin_unlock_irqrestore(&pmm_lock, flags);
         return NULL;
     }
@@ -397,6 +398,7 @@ void pmm_free_blocks(void* p, uint32_t count) {
 
     uint32_t flags;
     spin_lock_irqsave(&pmm_lock, &flags);
+    int first_freed = 0;
     for (uint32_t i = 0; i < count; i++) {
         if (frame + i >= max_blocks) {
             pr_warn("free of out-of-range frame 0x%x (%u frames from 0x%x, caller %p)\n",
@@ -413,13 +415,19 @@ void pmm_free_blocks(void* p, uint32_t count) {
         if (bitmap_test(frame + i)) {
             bitmap_unset(frame + i);
             used_blocks--;
+            if (i == 0)
+                first_freed = 1;
         } else {
             pr_warn("double free of frame 0x%x (%u frames from 0x%x, caller %p)\n",
                     (frame + i) * BLOCK_SIZE, count, addr,
                     __builtin_return_address(0));
         }
     }
-    last_free_frame = frame;
+    /* Only a run whose first frame actually became free may steer the
+     * next-fit cursor; a rejected or double free must not park it on a
+     * frame that is still in use. */
+    if (first_freed)
+        last_free_frame = frame;
     spin_unlock_irqrestore(&pmm_lock, flags);
 }
 
