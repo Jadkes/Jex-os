@@ -14,6 +14,7 @@
 #include "pmm.h"
 #include "paging.h"
 #include "spinlock.h"
+#include "task.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -22,15 +23,12 @@
 #define SBRK_MAX_PAGES   128          /* Per-call growth cap (512 KiB). */
 #define SBRK_GROW_LIMIT  0x1F000000u  /* Reject wraps near the 4GB top. */
 
-/**
- * @brief Current heap boundary (program break) and mapped high-water mark.
- *
- * program_break == 0 is the "not initialised" sentinel; a live break is
- * always >= SBRK_BASE, so 0 is never a valid value.
+/*
+ * The break belongs to the task: forked processes have separate address
+ * spaces, and a shared high-water mark makes the second process believe
+ * pages are mapped when they are not.  Each task's fields start at zero
+ * and are lazily initialised on its first sbrk().
  */
-static uint32_t program_break = 0;
-static uint32_t heap_end = 0;
-
 static spinlock_t sbrk_lock = SPINLOCK_INIT;
 
 /**
@@ -58,16 +56,20 @@ static void release_pages(uint32_t from, uint32_t to) {
  * @return The old program break address on success, or (void*)-1 on failure.
  */
 void* sbrk(intptr_t increment) {
+    task_t* task = cur_task();
+    if (!task)
+        return (void*)-1;
+
     uint32_t flags;
     spin_lock_irqsave(&sbrk_lock, &flags);
 
-    if (program_break == 0) {
-        program_break = SBRK_BASE;
-        heap_end = SBRK_BASE;
+    if (task->program_break == 0) {
+        task->program_break = SBRK_BASE;
+        task->heap_end = SBRK_BASE;
     }
 
     if (increment == 0) {
-        uint32_t brk = program_break;
+        uint32_t brk = task->program_break;
         spin_unlock_irqrestore(&sbrk_lock, flags);
         return (void*)brk;
     }
@@ -76,28 +78,28 @@ void* sbrk(intptr_t increment) {
     if (increment > 0) {
         uint32_t increase = (uint32_t)increment;
         if (increase > SBRK_GROW_LIMIT ||
-            program_break + increase < program_break) {
+            task->program_break + increase < task->program_break) {
             spin_unlock_irqrestore(&sbrk_lock, flags);
             return (void*)-1;
         }
     } else {
         /* Two's-complement magnitude, avoids -INT_MIN signed overflow. */
         uint32_t decrease = (uint32_t)0 - (uint32_t)increment;
-        if (decrease > program_break - SBRK_BASE) {
+        if (decrease > task->program_break - SBRK_BASE) {
             spin_unlock_irqrestore(&sbrk_lock, flags);
             return (void*)-1;
         }
     }
 
-    uint32_t old_break = program_break;
+    uint32_t old_break = task->program_break;
 
     if (increment > 0) {
-        uint32_t new_break = program_break + (uint32_t)increment;
-        uint32_t start_heap_end = heap_end;
+        uint32_t new_break = task->program_break + (uint32_t)increment;
+        uint32_t start_heap_end = task->heap_end;
         uint32_t mapped = 0;
         int ok = 1;
 
-        while (new_break > heap_end) {
+        while (new_break > task->heap_end) {
             if (mapped >= SBRK_MAX_PAGES) {
                 ok = 0;
                 break;
@@ -109,40 +111,40 @@ void* sbrk(intptr_t increment) {
                 break;
             }
 
-            if (map_page(frame, (void*)heap_end, 7) < 0) {
+            if (map_page(frame, (void*)task->heap_end, 7) < 0) {
                 pmm_free_block(frame);
                 ok = 0;
                 break;
             }
 
-            heap_end += SBRK_PAGE_SIZE;
+            task->heap_end += SBRK_PAGE_SIZE;
             mapped++;
         }
 
         if (!ok) {
             /* Tear down only the pages this call mapped. */
-            release_pages(start_heap_end, heap_end);
-            heap_end = start_heap_end;
+            release_pages(start_heap_end, task->heap_end);
+            task->heap_end = start_heap_end;
             spin_unlock_irqrestore(&sbrk_lock, flags);
             return (void*)-1;
         }
 
-        program_break = new_break;
+        task->program_break = new_break;
         spin_unlock_irqrestore(&sbrk_lock, flags);
         return (void*)old_break;
     }
 
     /* Shrink: drop whole pages that now sit entirely above the break.
      * The partial page containing the new break stays mapped. */
-    uint32_t new_break = program_break - ((uint32_t)0 - (uint32_t)increment);
+    uint32_t new_break = task->program_break - ((uint32_t)0 - (uint32_t)increment);
     uint32_t free_from = (new_break + SBRK_PAGE_SIZE - 1) & ~(SBRK_PAGE_SIZE - 1);
     if (free_from < SBRK_BASE)
         free_from = SBRK_BASE;
-    if (free_from < heap_end) {
-        release_pages(free_from, heap_end);
-        heap_end = free_from;
+    if (free_from < task->heap_end) {
+        release_pages(free_from, task->heap_end);
+        task->heap_end = free_from;
     }
-    program_break = new_break;
+    task->program_break = new_break;
 
     spin_unlock_irqrestore(&sbrk_lock, flags);
     return (void*)old_break;

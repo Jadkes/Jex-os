@@ -258,6 +258,8 @@ void init_tasking() {
     cur_task()->esp = cur_task()->ebp = 0;
     cur_task()->eip = 0;
     cur_task()->page_directory = &kernel_directory;
+    cur_task()->program_break = 0;
+    cur_task()->heap_end = 0;
     cur_task()->kstack = alloc_kernel_stack();
     /* No FPU image means the bootstrap task would share the raw unit
      * with every fork; that is a silent-corruption state, not a
@@ -758,6 +760,8 @@ int fork(registers_t* regs) {
     child->id = atomic_inc_return(&next_pid);
     spin_unlock_irqrestore(&pid_lock, flags);
     child->page_directory = new_dir;
+    child->program_break = parent->program_break;
+    child->heap_end = parent->heap_end;
     child->cpu_ticks = 0;
     child->state = STATE_READY;
     child->on_cpu = -1;
@@ -905,6 +909,8 @@ int kernel_fork_on(void (*func)(void*), void* arg, int cpu)
     spin_unlock_irqrestore(&pid_lock, flags);
 
     child->page_directory = new_dir;
+    child->program_break = 0;
+    child->heap_end = 0;
     child->cpu_ticks = 0;
     child->state = STATE_READY;
     child->on_cpu = -1;

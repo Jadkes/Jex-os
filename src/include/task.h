@@ -36,6 +36,8 @@ typedef struct task {
     uint32_t esp, ebp;                  /**< Stack and base pointers for context switching. */
     uint32_t eip;                       /**< Instruction pointer for context switching. */
     page_directory_t* page_directory;   /**< Virtual memory space for this task. */
+    uint32_t program_break;             /**< User heap break (0 = uninitialised). */
+    uint32_t heap_end;                  /**< Highest mapped heap page. */
     uint32_t kstack;                    /**< Kernel stack base for this task. */
     void* fpu_state;                    /**< Per-task x87/SSE image, aligned on use.
                                              See fpu.h; NULL only when the CPU
