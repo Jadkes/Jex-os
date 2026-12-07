@@ -52,6 +52,23 @@ static void test_heap_oom_null(void)
     /* Absurd size must fail cleanly with NULL, never "succeed" */
     void* p = kmalloc(0x0FFFFFFF);
     TEST_ASSERT(p == NULL, "huge kmalloc did not return NULL");
+
+    /* Sizes near SIZE_MAX used to wrap when the large-block header was
+     * added, turning a near-4GB request into a one-page allocation. */
+    p = kmalloc(0xFFFFFFFFu);
+    TEST_ASSERT(p == NULL, "kmalloc(SIZE_MAX) did not return NULL");
+    p = kmalloc(0xFFFFFFF0u);
+    TEST_ASSERT(p == NULL, "kmalloc(near SIZE_MAX) did not return NULL");
+
+    /* A failed grow must leave the original block untouched. */
+    uint8_t* big = kmalloc(4096);
+    TEST_ASSERT(big != NULL, "large seed alloc failed");
+    memset(big, 0x5A, 4096);
+    void* bad = krealloc(big, 0xFFFFFFFFu);
+    TEST_ASSERT(bad == NULL, "krealloc(SIZE_MAX) did not fail");
+    TEST_ASSERT(big[0] == 0x5A && big[4095] == 0x5A,
+                "failed krealloc damaged the original block");
+    kfree(big);
 }
 
 static void test_heap_kzalloc(void)
