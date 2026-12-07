@@ -113,6 +113,13 @@ Files: `src/bin/shell.c`.
   preferred over a marginal gain there; single-frame allocation is next-fit.
 - sbrk is serialized and now unmaps/frees pages on shrink; a failed grow tears
   down only the pages that call mapped (the old rollback leaked the mappings).
+  The break is per-task and copied on fork, so forked processes do not share a
+  heap high-water mark.
+- Review follow-ups: `large_pages_for()` returns 0 when adding the header would
+  wrap a near-`SIZE_MAX` size, so the request fails instead of turning into a
+  one-page allocation; `pmm_free_blocks()` moves the next-fit cursor only when
+  the run's first frame really became free; `clone_page_directory()` frees the
+  user pages it copied when an allocation fails mid-clone.
 - Paging exposes `paging_unmap_page_phys()` so sbrk shrink does not duplicate
   PTE-walking logic.
 - `heapcheck` reports the allocator snapshot plus PMM total/used/free in KB.
