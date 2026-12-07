@@ -37,8 +37,13 @@ static int class_to_index(size_t size) {
     return idx;
 }
 
-/* Pages needed for a large (PMM-backed) allocation including its header. */
+/* Pages needed for a large (PMM-backed) allocation including its header.
+ * Returns 0 when the size cannot be represented in 32 bits; without this
+ * check the header addition wraps and a near-4GB request can be satisfied
+ * by a single page while hdr->size claims the whole range. */
 static uint32_t large_pages_for(size_t size) {
+    if (size > (size_t)UINT32_MAX - sizeof(large_hdr_t))
+        return 0;
     uint32_t total = (uint32_t)size + (uint32_t)sizeof(large_hdr_t);
     return (total + SLAB_PAGE_SIZE - 1) / SLAB_PAGE_SIZE;
 }
@@ -200,6 +205,10 @@ void* kmalloc(size_t size) {
     /* Large allocation via PMM (> SLAB_MAX_SIZE) */
     if (size > SLAB_MAX_SIZE) {
         uint32_t pages = large_pages_for(size);
+        if (pages == 0) {
+            spin_unlock_irqrestore(&kheap_lock, flags);
+            return NULL;
+        }
         large_hdr_t* hdr = (large_hdr_t*)pmm_alloc_blocks(pages);
         if (!hdr) {
             spin_unlock_irqrestore(&kheap_lock, flags);
