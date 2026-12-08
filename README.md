@@ -38,9 +38,9 @@ self-hosting TCC compiler.
   spinlocks for short sections, and atomics for shared state; illegal sleeps
   panic loudly instead of deadlocking quietly
 - **Graphics** — DOS-style app platform: boot stays in VGA text mode and
-  `paint`/`demo` switch into a linear framebuffer on launch, restoring the
-  prompt on exit; integer-only `libgfx` supplies primitives, input events and
-  retained widgets
+  `paint`/`demo`/`doom` switch into a linear framebuffer on launch, restoring
+  the prompt on exit; integer-only `libgfx` supplies primitives, input events
+  and retained widgets
 - **Shell** — tab completion, command history, `ps`/`kill`/`top`, vix editor
 - **Debugging** — panic screen with register dump and stack trace, `dmesg`,
   GDB stub, ftrace-lite, a double-fault landing pad, a serial boot log, a
@@ -65,6 +65,8 @@ make measure-boot  # headless boot timing: kernel ms + host ms incl. GRUB
 make run-gfx           # graphics console in a QEMU window
 make test-gfx-apps     # headless paint/demo round trip (screendumps)
 make test-gfx-apps-smp # same round trip on four CPUs
+make test-gfx-doom     # headless Doom round trip (fetches the shareware WAD)
+make test-gfx-doom-smp # same round trip on two CPUs
 ```
 
 Boots with GRUB by default, which gives the kernel a proper memory map and
@@ -104,6 +106,8 @@ Requires `gcc` (i386), `binutils`, `python3`, `grub2-tools`, and
 - [x] TLB shootdown IPIs before returning kernel stacks to the PMM
 - [x] Graphics app platform: a VGA-text shell that switches into a linear
   framebuffer for `paint` and `demo`, backed by integer-only `libgfx`
+- [x] Doom shareware as a built-in ring-0 app, with WASD/mouse controls,
+  AC'97 sound effects and build-time-rendered music
 - [x] 64 MB disk image
 - [x] Audio: AC'97 44.1 kHz stereo PCM, MP3 playback from JexFS, and build-time
   MP3 transcoding
