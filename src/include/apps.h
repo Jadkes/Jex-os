@@ -51,6 +51,11 @@ extern const app_desc_t paint_app;
 extern const app_desc_t demo_app;
 extern const app_desc_t music_app;
 
+#ifdef JEXOS_DOOM
+extern const app_desc_t doom_app;
+int doom_app_run(int argc, char** argv);
+#endif
+
 #endif /* JEXOS_GFX */
 
 #endif /* APPS_H */

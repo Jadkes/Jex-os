@@ -1088,6 +1088,11 @@ void help_command() {
     terminal_writestring("  demo       - Widget gallery shared with paint\n");
     more_prompt(&hlp_line);
     terminal_writestring("  music      - MP3 player with track list and seek\n");
+    more_prompt(&hlp_line);
+#ifdef JEXOS_DOOM
+    terminal_writestring("  doom       - Doom (shareware), ESC for the menu\n");
+    more_prompt(&hlp_line);
+#endif
 #endif
 }
 
