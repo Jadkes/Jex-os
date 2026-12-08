@@ -8,6 +8,8 @@
 #ifndef KEYBOARD_H
 #define KEYBOARD_H
 
+#include <stdint.h>
+
 #define KBD_BUF_SIZE 256
 
 /* Set-1 scancode markers */
@@ -35,9 +37,18 @@
 #define SCAN_LEFT_SHIFT      42
 #define SCAN_RIGHT_SHIFT     54
 #define SCAN_CTRL            29
+#define SCAN_ALT             56
 
 /* ASCII control-code shorthand for Ctrl+<key> shortcuts */
 #define CTRL(ch)             ((ch) & 0x1F)
+
+/**
+ * @brief Current shift/ctrl/alt state as an INPUT_MOD_* mask.
+ *
+ * Graphics apps that care about modifiers themselves (Doom needs Ctrl to
+ * fire while the keydown is not delivered as an event) can poll this.
+ */
+uint8_t keyboard_modifier_state(void);
 
 /**
  * @brief Initialize the keyboard driver and register its interrupt handler.

@@ -94,6 +94,7 @@ unsigned char kbdus_shifted[128] = {
 /* State flags for modifier keys */
 bool shift_held = false;
 bool ctrl_held = false;
+bool alt_held = false;
 
 /* Map the modifier flags into the input event mask. */
 static uint8_t key_modifiers(void)
@@ -103,7 +104,14 @@ static uint8_t key_modifiers(void)
         modifiers |= INPUT_MOD_SHIFT;
     if (ctrl_held)
         modifiers |= INPUT_MOD_CTRL;
+    if (alt_held)
+        modifiers |= INPUT_MOD_ALT;
     return modifiers;
+}
+
+uint8_t keyboard_modifier_state(void)
+{
+    return key_modifiers();
 }
 
 /* Keyboard ring buffer — ISR produces, shell consumes (SPSC, no locks) */
@@ -152,11 +160,13 @@ void keyboard_callback(registers_t *regs) {
         }
         if (released_code == SCAN_LEFT_SHIFT || released_code == SCAN_RIGHT_SHIFT) shift_held = false;
         if (released_code == SCAN_CTRL) ctrl_held = false;
+        if (released_code == SCAN_ALT) alt_held = false;
     } else {
         /* Make code */
         if (scancode >= 128) return;  /* Defensive: OOB guard for kbdus[] */
         if (scancode == SCAN_LEFT_SHIFT || scancode == SCAN_RIGHT_SHIFT) { shift_held = true; return; }
         if (scancode == SCAN_CTRL) { ctrl_held = true; return; }
+        if (scancode == SCAN_ALT) { alt_held = true; return; }
 
         char c = shift_held ? kbdus_shifted[scancode] : kbdus[scancode];
 

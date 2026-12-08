@@ -27,6 +27,7 @@ typedef enum {
 
 #define INPUT_MOD_SHIFT      0x01u
 #define INPUT_MOD_CTRL       0x02u
+#define INPUT_MOD_ALT        0x04u
 
 #define INPUT_BUTTON_LEFT    0x01u
 #define INPUT_BUTTON_RIGHT   0x02u
