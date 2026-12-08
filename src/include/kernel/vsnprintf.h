@@ -13,6 +13,7 @@
  *
  * Supports: %d, %i, %u, %x, %X, %p, %s, %c, %%
  * Flags:   Zero-padding ('0'), width, left-justify ('-')
+ * Precision: ".N" (minimum digits for integers, maximum bytes for %s)
  * No floating-point or 64-bit division.
  *
  * Returns the number of characters that would be written

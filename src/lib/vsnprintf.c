@@ -125,6 +125,18 @@ int vsnprintf(char* buf, size_t size, const char* fmt, va_list args)
         if (left)
             zero = 0;
 
+        /* Optional precision: ".N".  Doom names its font lumps "STCFN%.3d"
+         * and its intermission graphics "WIA%d%.2d%.2d", so this is load-
+         * bearing rather than cosmetic.  A precision also implies integer
+         * zero-padding, which is what the C standard requires. */
+        int precision = -1;
+        if (*fmt == '.') {
+            fmt++;
+            precision = 0;
+            while (*fmt >= '0' && *fmt <= '9')
+                precision = precision * 10 + (*fmt++ - '0');
+        }
+
         /* Parse length modifier ('l' accepted but ignored on 32-bit) */
         int is_long = 0;
         if (*fmt == 'l') {
@@ -132,6 +144,11 @@ int vsnprintf(char* buf, size_t size, const char* fmt, va_list args)
             fmt++;
         }
         (void)is_long;  /* %ld == %d on 32-bit */
+
+        if (precision > width) {
+            width = precision;
+            zero = 1;
+        }
 
         switch (*fmt) {
             case 'd':
@@ -156,10 +173,14 @@ int vsnprintf(char* buf, size_t size, const char* fmt, va_list args)
             }
             case 's': {
                 const char* s = va_arg(args, const char*);
+                int written = 0;
                 if (!s)
                     s = "(null)";
-                while (*s && p < end)
+                while (*s && p < end &&
+                       (precision < 0 || written < precision)) {
                     *p++ = *s++;
+                    written++;
+                }
                 break;
             }
             case 'c':

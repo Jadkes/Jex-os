@@ -73,10 +73,24 @@ static void test_string_strncpy_edges(void)
     TEST_ASSERT(buf[0] == 'X', "strncpy(n=0) wrote a byte");
 }
 
+static void test_string_precision(void)
+{
+    char buf[32];
+
+    /* Doom-style lump names: "STCFN%.3d" and "WIA%d%.2d%.2d". */
+    snprintf(buf, sizeof(buf), "STCFN%.3d", 33);
+    TEST_ASSERT(strcmp(buf, "STCFN033") == 0, "%.3d precision broken");
+    snprintf(buf, sizeof(buf), "WIA%d%.2d%.2d", 1, 8, 9);
+    TEST_ASSERT(strcmp(buf, "WIA10809") == 0, "%.2d precision broken");
+    snprintf(buf, sizeof(buf), "%.8s", "abcdefghij");
+    TEST_ASSERT(strcmp(buf, "abcdefgh") == 0, "%.8s precision broken");
+}
+
 void register_string_tests(void)
 {
     test_register("string_memops", "memset/memcpy/memcmp edges", test_string_mem_ops);
     test_register("snprintf_trunc", "truncation + terminator", test_string_snprintf_truncate);
     test_register("snprintf_fmts", "d/x/u/c formats", test_string_formats);
+    test_register("snprintf_prec", "integer and string precision", test_string_precision);
     test_register("strncpy_edges", "exact count, padding, n=0", test_string_strncpy_edges);
 }
