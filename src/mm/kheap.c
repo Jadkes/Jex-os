@@ -593,8 +593,18 @@ char* strrchr(const char* s, int c) {
 
 char* strncpy(char* dest, const char* src, size_t n) {
     char* d = dest;
-    while (n-- && (*d++ = *src++));
-    /* Null-pad the remainder (standard strncpy behavior) */
-    while (n-- > 0) *d++ = '\0';
+
+    /* Copy at most n bytes, stopping at the source NUL.  The two loops use
+     * n as a live countdown: folding the decrement into the condition (as an
+     * earlier version did) leaves n at SIZE_MAX when the source fills the
+     * buffer exactly, and the padding loop then writes ~4 GB of zeros. */
+    while (n > 0 && *src) {
+        *d++ = *src++;
+        n--;
+    }
+    while (n > 0) {
+        *d++ = '\0';
+        n--;
+    }
     return dest;
 }

@@ -49,9 +49,34 @@ static void test_string_formats(void)
     TEST_ASSERT(strcmp(buf, "ok") == 0, "%%c broken");
 }
 
+static void test_string_strncpy_edges(void)
+{
+    char buf[16];
+
+    /* Source exactly fills the count: no terminator is written, and the
+     * padding loop must not run past the buffer.  This is the case that
+     * used to zero-fill the whole address space. */
+    memset(buf, 'X', sizeof(buf));
+    strncpy(buf, "abcd", 4);
+    TEST_ASSERT(memcmp(buf, "abcd", 4) == 0, "strncpy exact fill wrong");
+    TEST_ASSERT(buf[4] == 'X', "strncpy wrote past its count");
+
+    /* Short source: the remainder is zero-padded. */
+    memset(buf, 'X', sizeof(buf));
+    strncpy(buf, "ab", 5);
+    TEST_ASSERT(memcmp(buf, "ab\0\0\0", 5) == 0, "strncpy padding wrong");
+    TEST_ASSERT(buf[5] == 'X', "strncpy padded past its count");
+
+    /* Zero count touches nothing. */
+    memset(buf, 'X', sizeof(buf));
+    strncpy(buf, "abc", 0);
+    TEST_ASSERT(buf[0] == 'X', "strncpy(n=0) wrote a byte");
+}
+
 void register_string_tests(void)
 {
     test_register("string_memops", "memset/memcpy/memcmp edges", test_string_mem_ops);
     test_register("snprintf_trunc", "truncation + terminator", test_string_snprintf_truncate);
     test_register("snprintf_fmts", "d/x/u/c formats", test_string_formats);
+    test_register("strncpy_edges", "exact count, padding, n=0", test_string_strncpy_edges);
 }
